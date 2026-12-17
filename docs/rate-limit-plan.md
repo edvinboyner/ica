@@ -202,7 +202,14 @@ butik inte skapar fler anrop, persistens av budgetstate.
 
 ## Risker och öppna frågor
 
-- Användarvillkoren är olästa. Färre anrop gör inte användningen tillåten.
+- Användarvillkor (läst 2026-12-17, bara www.icagruppen.se och www.ica.se var nåbara):
+  icagruppen.se/anvandarvillkor gäller koncernens egen webbplats (privat,
+  icke-kommersiellt bruk; förbjuder att "inverka negativt på andras möjlighet att
+  använda hemsidan"). ica.se har villkor för appen och hjälproboten, men inga
+  funna som uttryckligen tillåter eller förbjuder automatiserad åtkomst.
+  Villkoren för själva e-handeln (handla.ica.se / handlaprivatkund.ica.se) och
+  deras robots.txt är **ej lästa** – de domänerna är blockerade här. Färre
+  anrop gör inte användningen tillåten.
 - Okänt om gränsen gäller per IP, konto, session eller värd
   (`handla.ica.se` / `handlaprivatkund.ica.se`); vanlig surfning kan räknas in.
 - Prisberäkningen som flyttas saknar tester i dag – tester skrivs först.
