@@ -49,6 +49,20 @@ utan nytt försök och sänker budgeten till 80 % av antalet anrop. Förvärmnin
 i bakgrunden medan korgen byggs) är beslutad men inte byggd; den ska ha en egen,
 lägre takt (förslag ≈ 15 anrop/5 min).
 
+**Fynd i ICA:s egen JS (index-Cc_3ok6f.js, läst lokalt 2026-12-17, ej verifierat mot riktiga svar):**
+- `PUT /stores/{id}/api/webproductpagews/v6/products` ("decorate"): tar en LISTA
+  productId (body) och returnerar `products[]` med `price`, `promoPrice`, `unitPrice`,
+  `promotions[]`, `basketLines` samt `missedPromotions[]`. Om priset/kampanjerna där
+  stämmer kan en hel korg kollas i ETT anrop per butik (≈ 64 anrop totalt) i stället
+  för 2 sortimentsanrop + 1 sökning per vara och butik. Okänt: kroppens exakta form,
+  om flerköps-/Stammis-erbjudanden ingår, och hur den beter sig för varor som butiken
+  inte för (`unknownProductsRegionId` finns som parameter).
+- `GET /v6/product-pages/promotions?categoryId=…&pageToken=…`: bläddringsbar lista över
+  butikens kampanjvaror. `GET /v4/promotion/{id}` och `/v4/promotion/retailer-id/{id}`:
+  kampanjdetaljer.
+- Sidan laddar AWS WAF:s captcha-SDK (awswaf.com/jsapi.js) – bekräftar källan till captchan.
+- Nästa steg: ETT verifierande anrop i användarens webbläsare (läsning, ändrar inte korgen).
+
 ## Bakgrund och hypotes
 
 Hypotes (OBEKRÄFTAD): ICA har infört en gräns på runt 80 API-anrop per 5 minuter.
