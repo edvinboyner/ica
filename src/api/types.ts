@@ -97,6 +97,20 @@ export interface StorePrice {
   availableCount: number;
 }
 
+/** Varför en butik inte (helt) ingår i ett resultat. */
+export type PendingReason =
+  | "not_reached" // hann inte hämtas (paus, spärr eller budgeten) – hämtas vid nästa körning
+  | "blocked" // ICA spärrade/utmanade anropet för den här butiken
+  | "error"; // anropet misslyckades (nätverk eller serverfel)
+
+/** En butik som ännu inte jämförts. */
+export interface PendingStore {
+  storeId: string;
+  storeName: string;
+  storeFormat: string;
+  reason: PendingReason;
+}
+
 export interface ComparisonResult {
   cartItems: ProductMatch[];
   stores: StorePrice[];
@@ -110,6 +124,21 @@ export interface ComparisonResult {
    * catalogue-based so all stores are on equal footing.
    */
   actualCartTotal: number;
+  /**
+   * Butiker som inte jämförts (än): paus, spärr eller fel. Saknas i äldre sparade
+   * resultat – tolka det som "alla jämförda". Det som redan hämtats är sparat, så en ny
+   * körning hämtar bara dessa.
+   */
+  pendingStores?: PendingStore[];
+  /** Antal butiker som skulle jämföras (jämförda + pendingStores) */
+  storesTotal?: number;
+}
+
+/** Delresultat som service workern publicerar medan en körning pågår. */
+export interface PartialComparison {
+  /** Tidpunkt (ms) då delresultatet byggdes */
+  at: number;
+  result: ComparisonResult;
 }
 
 // Content script message types

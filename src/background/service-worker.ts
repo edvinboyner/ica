@@ -22,14 +22,12 @@ import {
   type BudgetState,
   type CallBudget,
 } from "../api/callBudget";
-import {
-  createPriceCache,
-  decoratedKey,
-  type CacheStorage,
-} from "../api/priceCache";
+import { createPriceCache, type CacheStorage, type CachedDecorated } from "../api/priceCache";
 import { MAX_STORES_PER_RUN, selectStores } from "../utils/runPlanning";
 import { decorateInMainWorld } from "./mainWorld";
+import { HISTORY_MAX, mergeHistory, pickPadding, type HistoryEntry } from "../utils/itemHistory";
 import {
+  DECORATE_MAX_IDS,
   planDecorateGroups,
   priceFromDecorated,
   missingDecorated,
@@ -53,6 +51,8 @@ import type {
   ComparisonProgressState,
   Product,
   StorePrice,
+  PendingStore,
+  PartialComparison,
 } from "../api/types";
 import {
   fingerprintFromProductMatches,
@@ -294,7 +294,9 @@ async function applyCartInMainWorld(
 // ─── Comparison logic ────────────────────────────────────────────────────────
 
 /** Hur många decorate-anrop som reserveras från budgeten åt gången. */
-const DECORATE_BATCH_CALLS = 15;
+const DECORATE_BATCH_CALLS = 6;
+/** Högsta antal fyllnadsvaror ur historiken som läggs till i ett anrop. */
+const DECORATE_PADDING_CAP = 12;
 /** Samtidiga anrop i sidan (lågt – jämnt tempo i stället för bursts). */
 const DECORATE_MAX_CONCURRENT = 2;
 
@@ -305,6 +307,8 @@ interface ComparisonDiagnostics {
   /** Butiker som jämfördes, av hur många som fanns */
   storesCompared: number;
   storesAvailable: number;
+  /** Ingen ICA-flik var öppen, så det som saknades i cachen kunde inte hämtas */
+  searchSkipped: boolean;
   /** Tidpunkt då budgeten pausade körningen (spärr), annars null */
   pausedUntil: number | null;
   /** Antal VAROR där sökningen svarade 200 utan träff (saknas på riktigt) */
@@ -318,6 +322,7 @@ interface ComparisonDiagnostics {
 function newDiagnostics(): ComparisonDiagnostics {
   return {
     failedCatalogueStores: 0,
+    searchSkipped: false,
     storesCompared: 0,
     storesAvailable: 0,
     pausedUntil: null,
@@ -397,7 +402,8 @@ async function runComparison(
   // resten i fast ordning, så att en körning som pausas mitt i (budget eller spärr)
   // har hunnit klart med de första. Det som är hämtat sparas i cachen, så nästa körning
   // fortsätter där den förra slutade i stället för att börja om.
-  const selection = selectStores(allStores, storeId, MAX_STORES_PER_RUN);
+  // Butikerna som var billigast förra gången hämtas först, så delresultatet blir användbart tidigt.
+  const selection = selectStores(allStores, storeId, MAX_STORES_PER_RUN, await loadStoreRanking());
   const stores = selection.selected;
   diagnostics.storesAvailable = allStores.length;
   diagnostics.storesCompared = stores.length;
@@ -421,14 +427,19 @@ async function runComparison(
 
   // ── Prisuppslag (decorate): ETT anrop per butik ger hyllpris, aktuellt pris och
   // kampanjer för hela korgen. productId är densamma i alla butiker, så samma lista
-  // skickas till varje butik. Sparade uppslag (högst 6 h gamla) används direkt.
+  // skickas till varje butik. Sparade uppslag (högst 6 h gamla) används direkt, och
+  // eftersom cachen håller RÅDATA räknas priset om lokalt när antalet i korgen ändrats.
   const wanted: DecorateItem[] = [];
-  const seenProducts = new Set<string>();
+  const quantityOf = new Map<string, number>();
   for (const m of productMatches) {
-    if (seenProducts.has(m.productId)) continue;
-    seenProducts.add(m.productId);
+    if (quantityOf.has(m.productId)) continue;
+    quantityOf.set(m.productId, m.quantity);
     wanted.push({ productId: m.productId, quantity: m.quantity });
   }
+
+  // Historik över varor i korgen: används för att fylla upp anrop (se itemHistory.ts).
+  const history = mergeHistory(await loadItemHistory(), [...quantityOf.keys()], Date.now());
+  await saveItemHistory(history);
 
   /** butik → productId → tolkat pris */
   const priceByStore = new Map<string, Map<string, DecoratedPrice>>();
@@ -438,21 +449,120 @@ async function runComparison(
     m.set(pid, d);
   };
 
+  const wantedIds = wanted.map((w) => w.productId);
   const missingByStore: Array<{ storeId: string; items: DecorateItem[] }> = [];
   for (const store of stores) {
-    const hits = await priceCache.getDecorated(store.accountId, wanted).catch(() => new Map());
+    const hits = await priceCache.getDecorated(store.accountId, wantedIds).catch(() => new Map());
     const missing: DecorateItem[] = [];
     for (const item of wanted) {
-      const hit = hits.get(decoratedKey(item.productId, item.quantity));
-      if (hit) setPrice(store.accountId, item.productId, hit);
-      else missing.push(item);
+      const hit = hits.get(item.productId);
+      if (!hit) {
+        missing.push(item);
+      } else if (hit.found && hit.raw) {
+        setPrice(store.accountId, item.productId, priceFromDecorated(hit.raw, item.quantity));
+      } else {
+        setPrice(store.accountId, item.productId, missingDecorated());
+      }
     }
-    if (missing.length > 0) missingByStore.push({ storeId: store.accountId, items: missing });
+    if (missing.length === 0) continue;
+
+    // Fyll upp sista anropet med varor ur historiken som butikens cache saknar: ett anrop
+    // kostar lika mycket för 3 som för 24 id, så de hämtas i förväg utan extra anrop.
+    const room = Math.min(DECORATE_PADDING_CAP, (DECORATE_MAX_IDS - (missing.length % DECORATE_MAX_IDS)) % DECORATE_MAX_IDS);
+    if (room > 0) {
+      const have = await priceCache
+        .getDecorated(store.accountId, history.map((h) => h.id), { track: false })
+        .catch(() => new Map());
+      const exclude = new Set<string>([...quantityOf.keys(), ...have.keys()]);
+      for (const id of pickPadding(history, exclude, room)) {
+        missing.push({ productId: id, quantity: 1, extra: true });
+      }
+    }
+    missingByStore.push({ storeId: store.accountId, items: missing });
   }
   const groups = planDecorateGroups(missingByStore);
 
   // Utan öppen ICA-flik går det inte att hämta något nytt (token och session finns i sidan).
-  if (groups.length > 0 && icaTabId === null) throw new Error("NO_ICA_TAB");
+  // Det som finns i cachen visas ändå; bara om inget alls finns blir det ett fel (se längst ner).
+  if (groups.length > 0 && icaTabId === null) diagnostics.searchSkipped = true;
+
+  /** Fyller i namn och retailerProductId ur prisuppslagen (hemmabutiken först i listan). */
+  const fillIdentity = (): void => {
+    for (const m of productMatches) {
+      for (const map of priceByStore.values()) {
+        const d = map.get(m.productId);
+        if (!d) continue;
+        if (!m.retailerProductId && d.retailerProductId) m.retailerProductId = d.retailerProductId;
+        if (m.name === "Okänd vara" && d.name) m.name = d.name;
+        if (m.retailerProductId && m.name !== "Okänd vara") break;
+      }
+    }
+  };
+
+  /**
+   * Bygger resultatet av det som hunnit hämtas. En butik utan ETT enda tolkbart svar (spärr,
+   * fel, aldrig körd) utelämnas i stället för att visas som "allt saknas" och listas som
+   * "ej jämförd" med orsak. Returnerar null om ingen butik har något svar.
+   */
+  const assemble = (): { result: ComparisonResult; noAnswerStores: number } | null => {
+    fillIdentity();
+    const storePrices: StorePrice[] = [];
+    const pendingStores: PendingStore[] = [];
+    let noAnswerStores = 0;
+    for (const store of stores) {
+      const map = priceByStore.get(store.accountId);
+      const info = { storeId: store.accountId, storeName: store.name, storeFormat: store.storeFormat };
+      if (!map) {
+        pendingStores.push({ ...info, reason: "not_reached" });
+        continue;
+      }
+      const answers = [...map.values()];
+      if (!answers.some((d) => d.lookup === "found" || d.lookup === "no_match")) {
+        noAnswerStores += 1;
+        pendingStores.push({ ...info, reason: answers.some((d) => d.lookup === "blocked") ? "blocked" : "error" });
+        continue;
+      }
+      const products: Product[] = [];
+      const lookups = new Map<
+        string,
+        { price: number | null; available: boolean; maxDealUnits?: number; lookup: DecoratedPrice["lookup"] }
+      >();
+      for (const m of productMatches) {
+        const d = map.get(m.productId);
+        if (!d) continue; // varan hann inte kontrolleras i den här butiken
+        const product = toStoreProduct(m.productId, m.retailerProductId, d);
+        if (product) products.push(product);
+        const rid = m.retailerProductId ?? d.retailerProductId;
+        if (rid) {
+          lookups.set(rid, {
+            price: d.price,
+            available: d.available,
+            lookup: d.lookup,
+            ...(d.maxDealUnits !== undefined ? { maxDealUnits: d.maxDealUnits } : {}),
+          });
+        }
+      }
+      storePrices.push(buildStorePrice(store, productMatches, products, lookups));
+    }
+    if (!storePrices.length) return null;
+    const result: ComparisonResult = {
+      ...buildComparisonResult(productMatches, storePrices, storeId),
+      pendingStores,
+      storesTotal: stores.length,
+    };
+    return { result, noAnswerStores };
+  };
+
+  /** Publicerar ett delresultat så att popupen kan visa det medan resten hämtas. */
+  const publishPartial = async (): Promise<void> => {
+    const built = assemble();
+    if (!built) return;
+    const partial: PartialComparison = { at: Date.now(), result: built.result };
+    await chrome.storage.session.set({ comparisonPartial: partial }).catch(() => undefined);
+  };
+
+  // Det som redan fanns i cachen visas direkt, innan det första anropet skickas.
+  if (groups.length > 0) await publishPartial();
 
   const runOptions: DecorateRunOptions = {
     maxConcurrent: DECORATE_MAX_CONCURRENT,
@@ -465,7 +575,7 @@ async function runComparison(
       reserved = await budget.acquireMany("decorate", Math.min(DECORATE_BATCH_CALLS, groups.length - done));
     } catch (e) {
       if (!(e instanceof BudgetPausedError)) throw e;
-      diagnostics.pausedUntil = e.until; // spärr eller paus: resten blir "ej kontrollerade"
+      diagnostics.pausedUntil = e.until; // spärr eller paus: resten blir "ej jämförda"
       break;
     }
     const batch = groups.slice(done, done + reserved);
@@ -493,10 +603,7 @@ async function runComparison(
     }
 
     let stop = false;
-    const toCache = new Map<
-      string,
-      Array<{ productId: string; quantity: number; result: DecoratedPrice }>
-    >();
+    const toCache = new Map<string, Array<{ productId: string; item: CachedDecorated }>>();
     for (const call of run.calls) {
       const group = batch[call.groupIndex];
       if (!group) continue;
@@ -521,26 +628,33 @@ async function runComparison(
       };
       recorder.record(raw);
       await budget.report(call.status, retryAfterSec);
-      // Anropsnivå: ok → "found", 429/403/202 → "blocked", annars "error".
+      // Anropsnivå: ok → "found", 429/403/405/202 → "blocked", annars "error".
       const outcome = lookupStatusFor({ ...raw, matched: true });
-      if (outcome === "blocked") stop = true;
+      if (outcome === "blocked") stop = true; // captcha/spärr: inga fler anrop alls
 
       for (const item of group.items) {
+        const rawProduct =
+          outcome === "found" ? call.products.find((p) => p.productId === item.productId) : undefined;
+        if (outcome === "found") {
+          // Trygga svar (träff eller verkligt "saknas") sparas som rådata, även för fyllnadsvaror.
+          const list = toCache.get(call.storeId) ?? [];
+          list.push({
+            productId: item.productId,
+            item: rawProduct ? { found: true, raw: rawProduct } : { found: false },
+          });
+          toCache.set(call.storeId, list);
+        }
+        if (item.extra) continue; // fyllnadsvaror ingår aldrig i jämförelsen
         let d: DecoratedPrice;
         if (outcome === "found") {
-          const rawProduct = call.products.find((p) => p.productId === item.productId);
           d = rawProduct ? priceFromDecorated(rawProduct, item.quantity) : missingDecorated();
           if (d.lookup === "no_match") diagnostics.noMatchItems += 1;
         } else {
           d = unverifiedDecorated(outcome === "blocked" ? "blocked" : "error");
         }
         setPrice(call.storeId, item.productId, d);
-        const list = toCache.get(call.storeId) ?? [];
-        list.push({ productId: item.productId, quantity: item.quantity, result: d });
-        toCache.set(call.storeId, list);
       }
     }
-    // Bara trygga svar (träff eller verkligt "saknas") sparas; putDecorated filtrerar bort resten.
     for (const [sid, entries] of toCache) {
       await priceCache.putDecorated(sid, entries).catch(() => undefined);
     }
@@ -553,23 +667,13 @@ async function runComparison(
       total: n,
       detail: "Hämtar priser…",
     });
+    await publishPartial(); // delresultat efter varje batch, även den som blev spärrad
 
     if (stop) {
       if (!diagnostics.csrfFailed) diagnostics.pausedUntil = (await budget.snapshot()).blockedUntil;
       break;
     }
     if (run.calls.length === 0) break; // injektionen gav inget – försök inte i evighet
-  }
-
-  // Namn och retailerProductId kommer från prisuppslaget (hemmabutiken först i listan).
-  for (const m of productMatches) {
-    for (const map of priceByStore.values()) {
-      const d = map.get(m.productId);
-      if (!d) continue;
-      if (!m.retailerProductId && d.retailerProductId) m.retailerProductId = d.retailerProductId;
-      if (m.name === "Okänd vara" && d.name) m.name = d.name;
-      if (m.retailerProductId && m.name !== "Okänd vara") break;
-    }
   }
 
   // Varor där korgens pris är lägre än uppslaget visar (t.ex. Stammis-pris som uppslaget
@@ -584,53 +688,22 @@ async function runComparison(
     }
   }
 
-  // Bygg butikspriser. En butik utan ETT enda tolkbart svar (spärr, fel, aldrig körd)
-  // utelämnas i stället för att visas som "allt saknas".
-  const storePrices: StorePrice[] = [];
-  for (const store of stores) {
-    const map = priceByStore.get(store.accountId);
-    if (!map) continue; // aldrig körd (paus/spärr): hämtas vid nästa körning
-    const hasAnswer = [...map.values()].some((d) => d.lookup === "found" || d.lookup === "no_match");
-    if (!hasAnswer) {
-      diagnostics.failedCatalogueStores += 1;
-      continue;
-    }
-    const products: Product[] = [];
-    const lookups = new Map<
-      string,
-      { price: number | null; available: boolean; maxDealUnits?: number; lookup: DecoratedPrice["lookup"] }
-    >();
-    for (const m of productMatches) {
-      const d = map.get(m.productId);
-      if (!d) continue; // varan hann inte kontrolleras i den här butiken
-      const product = toStoreProduct(m.productId, m.retailerProductId, d);
-      if (product) products.push(product);
-      const rid = m.retailerProductId ?? d.retailerProductId;
-      if (rid) {
-        lookups.set(rid, {
-          price: d.price,
-          available: d.available,
-          lookup: d.lookup,
-          ...(d.maxDealUnits !== undefined ? { maxDealUnits: d.maxDealUnits } : {}),
-        });
-      }
-    }
-    storePrices.push(buildStorePrice(store, productMatches, products, lookups));
-  }
-  diagnostics.storesCompared = storePrices.length;
+  const built = assemble();
+  diagnostics.failedCatalogueStores = built?.noAnswerStores ?? 0;
+  diagnostics.storesCompared = built ? built.result.stores.length : 0;
 
-  if (!storePrices.length) {
-    // Säg som det är när orsaken är en spärr eller token, i stället för ett allmänt datafel.
+  if (!built) {
+    // Säg som det är när orsaken är en spärr, token eller saknad flik, i stället för ett datafel.
     if (diagnostics.csrfFailed) throw new Error("ICA_TOKEN_STALE");
     const blocked = recorder.records().find((r) => r.outcome === "blocked");
     if (blocked) throw new Error(`BLOCKED_HTTP_${blocked.status}`);
     if (diagnostics.pausedUntil !== null) {
       throw new BudgetPausedError(diagnostics.pausedUntil, "blocked");
     }
+    if (diagnostics.searchSkipped) throw new Error("NO_ICA_TAB");
     throw new Error("NO_STORE_DATA");
   }
-
-  return buildComparisonResult(productMatches, storePrices, storeId);
+  return built.result;
 }
 
 async function persistRebuildState(state: RebuildSessionState | null) {
@@ -693,6 +766,54 @@ const budget: CallBudget = createCallBudget({
 const priceCache = createPriceCache({
   storage: chrome.storage.local as unknown as CacheStorage,
 });
+
+// ─── Historik och butiksranking (lokalt, ingen extra nätverkstrafik) ─────────
+
+const ITEM_HISTORY_KEY = "itemHistory";
+const STORE_RANKING_KEY = "storeRanking";
+
+/** Varor som setts i korgen (för att fylla upp decorate-anrop). Fel läses som tom historik. */
+async function loadItemHistory(): Promise<HistoryEntry[]> {
+  try {
+    const raw = (await chrome.storage.local.get(ITEM_HISTORY_KEY))[ITEM_HISTORY_KEY];
+    return Array.isArray(raw) ? (raw as HistoryEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveItemHistory(history: HistoryEntry[]): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [ITEM_HISTORY_KEY]: history.slice(0, HISTORY_MAX) });
+  } catch {
+    /* best-effort: historiken är bara en förbättring */
+  }
+}
+
+/** Butik-id i den ordning de var billigast förra gången (billigast först). */
+async function loadStoreRanking(): Promise<string[]> {
+  try {
+    const raw = (await chrome.storage.local.get(STORE_RANKING_KEY))[STORE_RANKING_KEY];
+    return Array.isArray(raw) ? (raw as unknown[]).filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Sparar ordningen från ett resultat: jämförda butiker efter pris, sedan tidigare rankade
+ * butiker som inte ingick den här gången (så en avbruten körning inte glömmer resten).
+ */
+async function saveStoreRanking(result: ComparisonResult): Promise<void> {
+  try {
+    const compared = result.stores.map((s) => s.storeId);
+    const previous = await loadStoreRanking();
+    const ranking = [...compared, ...previous.filter((id) => !compared.includes(id))].slice(0, 500);
+    await chrome.storage.local.set({ [STORE_RANKING_KEY]: ranking });
+  } catch {
+    /* best-effort */
+  }
+}
 
 /**
  * Loggen ligger i chrome.storage.local (överlever omstart av tillägget/Chrome) och
@@ -778,6 +899,7 @@ async function finalizeCallReport(
     failedCatalogueStores: diagnostics.failedCatalogueStores,
     storesCompared: diagnostics.storesCompared,
     storesAvailable: diagnostics.storesAvailable,
+    searchSkipped: diagnostics.searchSkipped,
     pausedUntil: diagnostics.pausedUntil,
     noMatchItems: diagnostics.noMatchItems,
     priceGapItems: diagnostics.priceGapItems,
@@ -894,6 +1016,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // productId + antal, så de 2 sortimentsanropen för namn behövs inte.
         const cartItems = await fetchActiveCart(storeId, { recorder, budget }, { enrich: false });
         const fp = fingerprintFromCartItems(cartItems);
+        // Korgen hämtades ändå: notera varorna så att nästa körning kan fylla upp anrop med dem.
+        void loadItemHistory().then((h) =>
+          saveItemHistory(mergeHistory(h, cartItems.map((i) => i.productId), Date.now()))
+        );
         sendResponse({
           stale: fp !== cache.cartFingerprint,
           hasCache: true,
@@ -1012,6 +1138,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const diagnostics = newDiagnostics();
       try {
         const result = await runComparison(storeId, zipCode, recorder, diagnostics);
+        await saveStoreRanking(result);
         await saveComparisonCache({
           timestamp: Date.now(),
           sourceStoreId: storeId,
@@ -1026,6 +1153,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         await finalizeCallReport(recorder, diagnostics).catch((e) =>
           console.error("finalizeCallReport failed", e)
         );
+        // Delresultatet städas först: popupen ser att körningen är slut när förloppet försvinner.
+        await chrome.storage.session.remove("comparisonPartial").catch(() => undefined);
         await persistComparisonProgress(null);
       }
       return;

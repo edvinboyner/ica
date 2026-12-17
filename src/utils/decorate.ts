@@ -23,6 +23,12 @@ export const DECORATE_MAX_IDS = 24;
 export interface DecorateItem {
   productId: string;
   quantity: number;
+  /**
+   * True för en vara som INTE ligger i korgen utan fyller upp anropet (se itemHistory.ts).
+   * Ett anrop kostar lika mycket oavsett om det har 3 eller 24 id, så fyllnadsvaror
+   * hämtas i förväg utan extra anrop. De ingår aldrig i jämförelsen och räknas inte som "saknas".
+   */
+  extra?: boolean;
 }
 
 /** Ett anrop: en butik och högst DECORATE_MAX_IDS varor. */

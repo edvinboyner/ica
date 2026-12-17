@@ -100,8 +100,24 @@ const CART = {
     { productId: "p-4", quantity: 1, price: { amount: "15.00" }, finalPrice: { amount: "15.00" } },
   ],
 };
-const NAMES: Record<string, string> = { "1": "Mjölk Arla", "2": "Smör Bregott", "3": "Kaffe Gevalia", "4": "Bröd Pågen" };
-const SHELF: Record<string, number> = { "1": 20, "2": 30, "3": 10, "4": 15 };
+const NAMES: Record<string, string> = {
+  "1": "Mjölk Arla",
+  "2": "Smör Bregott",
+  "3": "Kaffe Gevalia",
+  "4": "Bröd Pågen",
+  "5": "Ost Arla",
+};
+const SHELF: Record<string, number> = { "1": 20, "2": 30, "3": 10, "4": 15, "5": 50 };
+/** Korgen som servern svarar med; testerna kan byta den mellan körningar. */
+let cartNow: { items: Array<Record<string, unknown>> } = CART;
+const cartOf = (ids: number[], quantity = 1) => ({
+  items: ids.map((i) => ({
+    productId: `p-${i}`,
+    quantity,
+    price: { amount: String(SHELF[String(i)]) },
+    finalPrice: { amount: String(SHELF[String(i)]) },
+  })),
+});
 
 /** Butikens position: hemmabutiken 0, "st0" 1, "st1" 2 … (ger olika priser per butik). */
 const storeIndex = (storeId: string): number => (storeId === "home" ? 0 : Number(storeId.slice(2)) + 1);
@@ -155,7 +171,7 @@ function route(
     const o = override?.(url, init);
     if (o) return o;
     if (url.includes("/store/v1")) return res(200, makeStores(stores));
-    if (url.includes("/carts/active")) return res(200, CART);
+    if (url.includes("/carts/active")) return res(200, cartNow);
     if (isDecorate(url)) {
       const storeId = url.match(/\/stores\/([^/]+)\//)![1];
       return res(200, decorateBody(url, init, decorate?.(storeId)));
@@ -173,6 +189,7 @@ beforeEach(async () => {
   vi.stubGlobal("window", {
     __INITIAL_STATE__: { session: { csrf: { token: "TEST-TOKEN" }, metadata: { assetVersion: "v1" } } },
   });
+  cartNow = CART;
   env.local.storeId = "home"; // sätts i verkligheten av content-scriptet
   await import("./service-worker");
 });
@@ -180,10 +197,17 @@ afterEach(async () => {
   // Handlern svarar innan dess finally-block (rapport, rensning av förlopp) är klart.
   // Vänta in det innan chrome-stubben tas bort, annars kastar den sista skrivningen.
   await vi.waitFor(() => expect(env.session.comparisonProgress).toBeUndefined());
+  // Två körningar i samma test kan avsluta i omvänd ordning: ge nästa finally-block tid att bli klart.
+  await new Promise((r) => setTimeout(r, 30));
   vi.unstubAllGlobals();
 });
 
 const compare = (storeId = "home") => env.send({ type: "GET_COMPARISON", zipCode: "12345", storeId });
+/** Väntar in föregående körnings rapport och nollställer den, så att nästa report() ger den nya. */
+const resetReport = async () => {
+  await vi.waitFor(() => expect(env.session.callReport).toBeDefined());
+  delete env.session.callReport;
+};
 const report = async () => {
   await vi.waitFor(() => expect(env.session.callReport).toBeDefined());
   return env.session.callReport as any;
@@ -281,10 +305,10 @@ describe("jämförelse med många butiker", () => {
     await compare();
     const keys = Object.keys(env.local).filter((k) => k.startsWith("decCache:"));
     expect(keys).toContain("decCache:home");
-    for (const k of keys) {
-      expect(Object.values(env.local[k] as Record<string, any>).every((e) => e.lookup === "found" || e.lookup === "no_match")).toBe(true);
-    }
-    expect(keys).not.toContain("decCache:st1");
+    expect(keys).not.toContain("decCache:st1"); // spärrad butik: inget sparas
+    // Det som sparas är rådata (hyllpris + kampanjer), aldrig ett utfall
+    const home = env.local["decCache:home"] as Record<string, any>;
+    expect(home["p-1"]).toMatchObject({ found: true, raw: { regular: expect.any(String), available: true } });
   });
 
   it("loggar alla anrop löpande i storage.local", async () => {
@@ -322,6 +346,240 @@ describe("jämförelse med många butiker", () => {
     const resp = await compare();
     expect(resp).toMatchObject({ type: "COMPARISON_ERROR", error: "NO_ICA_TAB" });
     expect(callsTo(DECORATE)).toBe(0);
+  });
+});
+
+/** Alla decorate-anrop hittills: butik + id-lista, i den ordning de skickades. */
+const decorateCalls = () =>
+  fetchMock.mock.calls
+    .filter((c) => isDecorate(String(c[0])))
+    .map((c) => ({
+      storeId: String(c[0]).match(/\/stores\/([^/]+)\//)![1],
+      ids: JSON.parse(c[1].body) as string[],
+    }));
+/** Tar bort alla sparade prisuppslag men behåller historik och ranking. */
+const wipePriceCache = () => {
+  for (const k of Object.keys(env.local)) if (k.startsWith("decCache:")) delete env.local[k];
+};
+
+describe("återanvändning av sparade priser", () => {
+  it("ändrad mängd i korgen kräver INGA nya prisanrop (cachen håller rådata)", async () => {
+    route(6);
+    cartNow = cartOf([1, 2, 3], 1);
+    await compare();
+    expect(callsTo(DECORATE)).toBe(6);
+
+    // Samma varor, men nu 3 av vara 1 och 2 av vara 2: priset räknas om lokalt.
+    fetchMock.mockClear();
+    await resetReport();
+    cartNow = {
+      items: [
+        { productId: "p-1", quantity: 3, price: { amount: "20" }, finalPrice: { amount: "20" } },
+        { productId: "p-2", quantity: 2, price: { amount: "30" }, finalPrice: { amount: "30" } },
+        { productId: "p-3", quantity: 1, price: { amount: "10" }, finalPrice: { amount: "10" } },
+      ],
+    };
+    const resp = await compare();
+    expect(resp.type).toBe("COMPARISON_RESULT");
+    expect(callsTo(DECORATE)).toBe(0);
+    const home = resp.data.stores.find((x: any) => x.storeId === "home");
+    expect(home.totalPrice).toBeCloseTo(3 * 20 + 2 * 30 + 10, 5);
+  });
+
+  it("kampanj som kräver antal 2 gäller först när antalet nås – utan nytt anrop", async () => {
+    route(3, undefined, () => ({
+      promos: { 1: [{ description: "2 för 30 kr", requiredProductQuantity: 2 }] },
+    }));
+    cartNow = cartOf([1], 1);
+    const one = await compare();
+    expect(one.data.stores[0].products[0].price).toBe(20); // antal 1: hyllpris
+
+    fetchMock.mockClear();
+    await resetReport();
+    cartNow = cartOf([1], 2);
+    const two = await compare();
+    expect(callsTo(DECORATE)).toBe(0);
+    const home = two.data.stores.find((x: any) => x.storeId === "home");
+    expect(home.products[0].price).toBe(15); // antal 2: "2 för 30 kr"
+  });
+
+  it("fyller upp anropet med varor ur historiken – utan extra anrop – och de är sedan gratis", async () => {
+    route(4);
+    cartNow = cartOf([1, 2], 1);
+    await compare();
+    expect(decorateCalls()).toHaveLength(4);
+    expect(decorateCalls().every((c) => c.ids.length === 2)).toBe(true); // första gången: inget att fylla upp med
+
+    // Rensa prisuppslagen men behåll historiken, och byt korg till bara vara 3.
+    wipePriceCache();
+    fetchMock.mockClear();
+    await resetReport();
+    cartNow = cartOf([3], 1);
+    await compare();
+    const second = decorateCalls();
+    expect(second).toHaveLength(4); // fortfarande ETT anrop per butik
+    for (const c of second) {
+      expect(c.ids[0]).toBe("p-3"); // korgens vara först
+      expect(c.ids.slice(1).sort()).toEqual(["p-1", "p-2"]); // fyllnad ur historiken
+    }
+
+    // Nu läggs vara 1 i korgen: den hämtades redan som fyllnad → inga prisanrop alls.
+    fetchMock.mockClear();
+    await resetReport();
+    cartNow = cartOf([1, 3], 1);
+    const third = await compare();
+    expect(third.type).toBe("COMPARISON_RESULT");
+    expect(callsTo(DECORATE)).toBe(0);
+    expect(third.data.stores).toHaveLength(4);
+  });
+
+  it("fyllnadsvaror syns aldrig i jämförelsen och räknas inte som 'saknas'", async () => {
+    route(3, undefined, (sid) => (sid === "st0" ? { omit: [1] } : {})); // st0 säljer inte vara 1
+    cartNow = cartOf([1, 2], 1);
+    await compare();
+    wipePriceCache();
+    await resetReport();
+    cartNow = cartOf([3], 1);
+    const resp = await compare();
+    for (const st of resp.data.stores) expect(st.products.map((p: any) => p.productId)).toEqual(["p-3"]);
+    const r = await report();
+    expect(r.noMatch).toBe(0);
+    // men butikens "säljer inte"-svar för fyllnadsvaran är sparat
+    expect((env.local["decCache:st0"] as any)["p-1"]).toMatchObject({ found: false });
+  });
+
+  it("fyllnad läggs aldrig till i en butik som redan har allt i cachen (inga anrop alls)", async () => {
+    route(3);
+    cartNow = cartOf([1, 2], 1);
+    await compare();
+    fetchMock.mockClear();
+    await resetReport();
+    await compare();
+    expect(callsTo(DECORATE)).toBe(0);
+  });
+});
+
+describe("delresultat och ej jämförda butiker", () => {
+  /** Alla värden som service workern skrivit till session-nyckeln `comparisonPartial`. */
+  function capturePartials() {
+    const seen: any[] = [];
+    const set = env.chromeStub.storage.session.set;
+    env.chromeStub.storage.session.set = (o: Record<string, unknown>, cb?: () => void) => {
+      if (o.comparisonPartial) seen.push(JSON.parse(JSON.stringify(o.comparisonPartial)));
+      return set(o, cb);
+    };
+    return seen;
+  }
+
+  it("publicerar delresultat medan körningen pågår och städar efteråt", async () => {
+    route(14);
+    const partials = capturePartials();
+    const resp = await compare();
+    expect(resp.data.stores).toHaveLength(14);
+    // 14 anrop i batchar om 6 → minst tre delresultat; antalet jämförda växer
+    expect(partials.length).toBeGreaterThanOrEqual(3);
+    const sizes = partials.map((p) => p.result.stores.length);
+    expect([...sizes].sort((a, b) => a - b)).toEqual(sizes);
+    expect(sizes[sizes.length - 1]).toBe(14);
+    for (const p of partials) {
+      expect(p.result.storesTotal).toBe(14);
+      expect(p.result.stores.length + p.result.pendingStores.length).toBe(14);
+    }
+    await vi.waitFor(() => expect(env.session.comparisonPartial).toBeUndefined());
+  });
+
+  it("cachade butiker visas direkt som delresultat innan första anropet", async () => {
+    route(6);
+    await compare(); // fyller cachen för alla 6
+    // en ny vara i korgen kräver nya anrop till alla – men de gamla varorna är cachade
+    fetchMock.mockClear();
+    await resetReport();
+    cartNow = cartOf([1, 2, 3, 4, 5], 1);
+    const partials = capturePartials();
+    await compare();
+    // Första delresultatet byggs före anropen; där finns redan alla butiker (med de cachade varorna)
+    expect(partials[0].result.storesTotal).toBe(6);
+    expect(partials[0].result.stores.length).toBe(6);
+  });
+
+  it("spärr mitt i: resultatet listar vilka butiker som inte jämförts, och varför", async () => {
+    let n = 0;
+    route(10, (u) => {
+      if (!isDecorate(u)) return undefined;
+      n += 1;
+      return n > 3 ? res(405, "", { "x-amzn-waf-action": "captcha" }) : undefined;
+    });
+    const resp = await compare();
+    expect(resp.type).toBe("COMPARISON_RESULT");
+    const { stores, pendingStores, storesTotal } = resp.data;
+    expect(storesTotal).toBe(10);
+    expect(stores.length + pendingStores.length).toBe(10);
+    expect(pendingStores.length).toBeGreaterThan(0);
+    // Ingen butik finns i båda listorna
+    const ids = new Set(stores.map((x: any) => x.storeId));
+    expect(pendingStores.every((x: any) => !ids.has(x.storeId))).toBe(true);
+    // Orsaken är angiven: spärrad eller inte hunnen
+    expect(pendingStores.every((x: any) => ["blocked", "not_reached"].includes(x.reason))).toBe(true);
+    expect(pendingStores.some((x: any) => x.reason === "blocked")).toBe(true);
+    expect(pendingStores[0]).toMatchObject({ storeName: expect.any(String), storeFormat: expect.any(String) });
+  });
+
+  it("omkörning efter spärren hämtar bara de butiker som saknas", async () => {
+    let blockFrom: number | null = 4;
+    let n = 0;
+    route(10, (u) => {
+      if (!isDecorate(u)) return undefined;
+      n += 1;
+      return blockFrom !== null && n >= blockFrom ? res(405, "", { "x-amzn-waf-action": "captcha" }) : undefined;
+    });
+    const first = await compare();
+    const done = first.data.stores.length;
+    expect(done).toBeLessThan(10);
+
+    // Spärren är över (budgeten nollställs här – i verkligheten efter pausen)
+    delete env.local.budgetState;
+    blockFrom = null;
+    fetchMock.mockClear();
+    await resetReport();
+    const second = await compare();
+    expect(second.data.stores).toHaveLength(10);
+    expect(second.data.pendingStores).toEqual([]);
+    expect(callsTo(DECORATE)).toBe(10 - done); // bara de som saknades
+  });
+
+  it("utan ICA-flik visas det som finns i cachen i stället för ett fel", async () => {
+    route(5);
+    await compare();
+    delete env.local["decCache:st2"]; // en butik saknar uppgifter
+    delete env.local["decCache:st3"];
+    env.chromeStub.tabs.query = async () => [];
+    await resetReport();
+    fetchMock.mockClear();
+    const resp = await compare();
+    expect(resp.type).toBe("COMPARISON_RESULT");
+    expect(resp.data.stores).toHaveLength(3);
+    expect(resp.data.pendingStores.map((x: any) => x.storeId).sort()).toEqual(["st2", "st3"]);
+    expect(resp.data.pendingStores.every((x: any) => x.reason === "not_reached")).toBe(true);
+    expect(callsTo(DECORATE)).toBe(0);
+    expect((await report()).searchSkipped).toBe(true);
+  });
+});
+
+describe("butiksordning från förra jämförelsen", () => {
+  it("de billigaste butikerna hämtas först nästa gång (hemmabutiken alltid först)", async () => {
+    route(8);
+    const first = await compare();
+    const cheapOrder: string[] = first.data.stores.map((x: any) => x.storeId);
+    expect(env.local.storeRanking).toEqual(expect.arrayContaining(cheapOrder));
+
+    wipePriceCache();
+    fetchMock.mockClear();
+    await resetReport();
+    await compare();
+    const order = decorateCalls().map((c) => c.storeId);
+    expect(order[0]).toBe("home");
+    // Övriga butiker hämtas i den ordning de rankades (billigast först)
+    expect(order).toEqual(["home", ...cheapOrder.filter((id) => id !== "home")]);
   });
 });
 

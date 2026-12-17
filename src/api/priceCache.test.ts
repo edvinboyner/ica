@@ -5,7 +5,6 @@ import {
   SEARCH_TTL_MS,
   compactProduct,
   createPriceCache,
-  decoratedKey,
   expandProduct,
   isCacheableLookup,
   searchKey,
@@ -210,48 +209,53 @@ describe("prune", () => {
 });
 
 describe("prisuppslagscache (decorate)", () => {
-  const found = {
+  const rawProduct = {
+    productId: "p1",
     retailerProductId: "R1",
     name: "Vara 1",
-    regular: 20,
-    current: null,
-    price: 15,
+    regular: "20.00",
     available: true,
-    lookup: "found" as const,
+    promotions: [{ description: "2 för 30 kr", requiredQty: 2 }],
   };
 
-  it("sparar och läser per butik och antal (priset beror på antalet)", async () => {
+  it("sparar RÅDATA per butik och vara (inte priset för ett visst antal)", async () => {
     const { cache } = setup();
-    await cache.putDecorated("A", [{ productId: "p1", quantity: 2, result: found }]);
-    const hit = await cache.getDecorated("A", [
-      { productId: "p1", quantity: 2 },
-      { productId: "p1", quantity: 1 }, // annat antal → ingen träff
-    ]);
-    expect([...hit.keys()]).toEqual([decoratedKey("p1", 2)]);
-    expect(hit.get(decoratedKey("p1", 2))).toMatchObject({ price: 15, lookup: "found" });
+    await cache.putDecorated("A", [{ productId: "p1", item: { found: true, raw: rawProduct } }]);
+    const hit = await cache.getDecorated("A", ["p1", "p2"]);
+    expect([...hit.keys()]).toEqual(["p1"]);
+    expect(hit.get("p1")).toEqual({ found: true, raw: rawProduct });
     // en annan butik delar inte posten
-    expect((await cache.getDecorated("B", [{ productId: "p1", quantity: 2 }])).size).toBe(0);
+    expect((await cache.getDecorated("B", ["p1"])).size).toBe(0);
     expect(cache.usage().decoratedHits).toBe(1);
   });
 
-  it("sparar bara trygga svar (träff eller verkligt 'saknas'), aldrig spärr eller fel", async () => {
-    const { cache, storage } = setup();
-    const unverified = { ...found, price: null, available: false };
-    await cache.putDecorated("A", [
-      { productId: "p1", quantity: 1, result: { ...unverified, lookup: "blocked" } },
-      { productId: "p2", quantity: 1, result: { ...unverified, lookup: "error" } },
-      { productId: "p3", quantity: 1, result: { ...unverified, lookup: "no_match" } },
-    ]);
-    const stored = storage.data["decCache:A"] as Record<string, unknown>;
-    expect(Object.keys(stored)).toEqual([decoratedKey("p3", 1)]);
+  it("minns att butiken inte säljer varan (found: false)", async () => {
+    const { cache } = setup();
+    await cache.putDecorated("A", [{ productId: "p9", item: { found: false } }]);
+    expect((await cache.getDecorated("A", ["p9"])).get("p9")).toEqual({ found: false });
+  });
+
+  it("track: false räknas inte som cacheanvändning", async () => {
+    const { cache } = setup();
+    await cache.putDecorated("A", [{ productId: "p1", item: { found: true, raw: rawProduct } }]);
+    await cache.getDecorated("A", ["p1"], { track: false });
+    expect(cache.usage().decoratedHits).toBe(0);
+    expect(cache.usage().oldestAt).toBeNull();
   });
 
   it("utgångna poster används inte och rensas av prune", async () => {
     const { cache, clock, storage } = setup();
-    await cache.putDecorated("A", [{ productId: "p1", quantity: 1, result: found }]);
+    await cache.putDecorated("A", [{ productId: "p1", item: { found: true, raw: rawProduct } }]);
     clock.t += DECORATED_TTL_MS + 1;
-    expect((await cache.getDecorated("A", [{ productId: "p1", quantity: 1 }])).size).toBe(0);
+    expect((await cache.getDecorated("A", ["p1"])).size).toBe(0);
     await cache.prune();
     expect(storage.data["decCache:A"]).toBeUndefined();
+  });
+
+  it("nya poster skriver inte över andra varor i samma butik", async () => {
+    const { cache } = setup();
+    await cache.putDecorated("A", [{ productId: "p1", item: { found: true, raw: rawProduct } }]);
+    await cache.putDecorated("A", [{ productId: "p2", item: { found: false } }]);
+    expect([...(await cache.getDecorated("A", ["p1", "p2"])).keys()].sort()).toEqual(["p1", "p2"]);
   });
 });

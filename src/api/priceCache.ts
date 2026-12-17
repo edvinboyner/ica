@@ -8,9 +8,10 @@
  *                  livslängd 6 h. Antalet ingår eftersom flerköpserbjudanden
  *                  ("2 för 70 kr") ger olika pris beroende på hur många som köps.
  *
- *   • prisuppslag (decorate) – en post per butik (`decCache:<butik>`), nyckel
- *                  `<productId>:<antal>`, livslängd 6 h. Ger hyllpris, aktuellt pris och
- *                  kampanjer för en vara i en butik; ersätter sortiment + sökning.
+ *   • prisuppslag (decorate) – en post per butik (`decCache:<butik>`), nyckel `<productId>`,
+ *                  livslängd 6 h. Sparar RÅA fält (hyllpris, aktuellt pris, kampanjtexter) och
+ *                  inte det uträknade priset, så en ändrad mängd i korgen kräver inga nya
+ *                  anrop – priset räknas om lokalt för det antal som gäller just nu.
  *
  * Bara KOMPLETTA och TRYGGA svar sparas: ett sortiment där något anrop misslyckades,
  * eller ett sökresultat som blev spärrat/fel, sparas aldrig – annars skulle ett fel
@@ -21,7 +22,7 @@
 import type { LookupStatus } from "./callLog";
 import type { Product } from "./types";
 import type { StoreCatalogue } from "./icaClient";
-import type { DecoratedPrice } from "../utils/decorate";
+import type { RawDecoratedProduct } from "../utils/decorate";
 
 /** Livslängd för ett sparat sortiment. */
 export const CATALOGUE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -72,16 +73,17 @@ interface SearchEntry extends CachedSearch {
 
 type SearchMap = Record<string, SearchEntry>;
 
-interface DecoratedEntry extends DecoratedPrice {
+/** Sparat prisuppslag för en vara i en butik. `found: false` = butiken säljer den inte. */
+export interface CachedDecorated {
+  found: boolean;
+  raw?: RawDecoratedProduct;
+}
+
+interface DecoratedEntry extends CachedDecorated {
   at: number;
 }
 
 type DecoratedMap = Record<string, DecoratedEntry>;
-
-/** Nyckel för ett prisuppslag inom en butik (antalet påverkar flerköpserbjudanden). */
-export function decoratedKey(productId: string, quantity: number): string {
-  return `${productId}:${quantity}`;
-}
 
 export function compactProduct(p: Product): CompactProduct {
   return {
@@ -151,13 +153,19 @@ export interface PriceCache {
     storeId: string,
     entries: ReadonlyArray<{ retailerProductId: string; quantity: number; result: CachedSearch }>
   ): Promise<void>;
+  /** Färska prisuppslag per productId. Saknade eller utgångna poster finns inte i resultatet. */
   getDecorated(
     storeId: string,
-    wanted: ReadonlyArray<{ productId: string; quantity: number }>
-  ): Promise<Map<string, DecoratedPrice>>;
+    productIds: readonly string[],
+    options?: { track?: boolean }
+  ): Promise<Map<string, CachedDecorated>>;
+  /**
+   * Sparar uppslag. Anroparen ger bara TRYGGA svar (träff eller verkligt "saknas");
+   * spärr och fel ska aldrig hit.
+   */
   putDecorated(
     storeId: string,
-    entries: ReadonlyArray<{ productId: string; quantity: number; result: DecoratedPrice }>
+    entries: ReadonlyArray<{ productId: string; item: CachedDecorated }>
   ): Promise<void>;
   /** Tar bort utgångna poster så att lagringen inte växer i det oändliga. */
   prune(): Promise<number>;
@@ -241,32 +249,30 @@ export function createPriceCache(options: PriceCacheOptions): PriceCache {
       });
     },
 
-    async getDecorated(storeId, wanted) {
+    async getDecorated(storeId, productIds, options) {
+      const track = options?.track !== false; // false = bara titta (räknas inte som cacheanvändning)
       const key = DEC_PREFIX + storeId;
       const map = ((await storage.get(key))[key] ?? {}) as DecoratedMap;
-      const out = new Map<string, DecoratedPrice>();
-      for (const w of wanted) {
-        const k = decoratedKey(w.productId, w.quantity);
-        const e = map[k];
+      const out = new Map<string, CachedDecorated>();
+      for (const id of productIds) {
+        const e = map[id];
         if (!e || !fresh(e.at, decTtl)) continue;
-        usage.decoratedHits += 1;
-        noteUse(e.at);
-        const { at: _at, ...result } = e;
-        out.set(k, result);
+        if (track) {
+          usage.decoratedHits += 1;
+          noteUse(e.at);
+        }
+        out.set(id, e.found ? { found: true, ...(e.raw ? { raw: e.raw } : {}) } : { found: false });
       }
       return out;
     },
 
     putDecorated(storeId, entries) {
-      const cacheable = entries.filter((e) => isCacheableLookup(e.result.lookup));
-      if (cacheable.length === 0) return Promise.resolve();
+      if (entries.length === 0) return Promise.resolve();
       return serialized(async () => {
         const key = DEC_PREFIX + storeId;
         const map = ((await storage.get(key))[key] ?? {}) as DecoratedMap;
         const t = now();
-        for (const e of cacheable) {
-          map[decoratedKey(e.productId, e.quantity)] = { ...e.result, at: t };
-        }
+        for (const e of entries) map[e.productId] = { ...e.item, at: t };
         await storage.set({ [key]: map });
       });
     },

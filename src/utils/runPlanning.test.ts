@@ -55,6 +55,29 @@ describe("selectStores", () => {
   it("tar minst en butik även om max är 0", () => {
     expect(selectStores(stores, null, 0).selected).toHaveLength(1);
   });
+
+  describe("rangordning från förra jämförelsen", () => {
+    it("rankade butiker kommer först (billigast först), hemmabutiken ändå allra först", () => {
+      const { selected } = selectStores(stores, "n1", 6, ["x1", "s1", "m2"]);
+      expect(selected.map((s) => s.accountId)).toEqual(["n1", "x1", "s1", "m2", "m1", "k1"]);
+    });
+
+    it("orankade butiker följer den vanliga ordningen efter de rankade", () => {
+      const { selected } = selectStores(stores, null, 6, ["s1"]);
+      expect(selected.map((s) => s.accountId)).toEqual(["s1", "m1", "m2", "k1", "n1", "x1"]);
+    });
+
+    it("ignorerar id:n i rankingen som inte längre finns", () => {
+      const { selected } = selectStores(stores, null, 3, ["borta", "k1"]);
+      expect(selected.map((s) => s.accountId)).toEqual(["k1", "m1", "m2"]);
+    });
+
+    it("tom ranking ger samma ordning som förut", () => {
+      expect(selectStores(stores, null, 6, []).selected.map((s) => s.accountId)).toEqual(
+        selectStores(stores, null, 6).selected.map((s) => s.accountId)
+      );
+    });
+  });
 });
 
 describe("searchQueryFor", () => {
