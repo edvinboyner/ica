@@ -32,6 +32,9 @@ function copyExtensionFiles() {
       // ../../popup/popup.css -> ./popup.css
       html = html.replace(/src="\.\.\/\.\.\/popup\.js"/g, 'src="../popup.js"');
       html = html.replace(/href="\.\.\/\.\.\/popup\/popup\.css"/g, 'href="./popup.css"');
+      // Delade chunks (t.ex. callLog) får en modulepreload-länk med samma
+      // felaktiga prefix: ../../chunks/ -> ../chunks/
+      html = html.replace(/href="\.\.\/\.\.\/chunks\//g, 'href="../chunks/');
       writeFileSync(`${dstDir}/index.html`, html);
 
       // Remove the Vite-generated HTML artifact (wrong path)
