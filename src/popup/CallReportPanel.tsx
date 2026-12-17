@@ -22,7 +22,7 @@ interface CallReportPanelProps {
 
 /**
  * Visar hur många anrop körningen gjorde och vilka statuskoder som kom tillbaka.
- * Skiljer tydligt på "spärrad" (429/403/202) och "varan saknas" (200 utan träff).
+ * Skiljer tydligt på "spärrad" (429/403/405/202) och "varan saknas" (200 utan träff).
  */
 /** Klockslag (HH:MM) för när en sparad uppgift hämtades. */
 function formatCacheClock(ms: number): string {
@@ -142,7 +142,7 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
             label="Saknas på riktigt (200 utan träff)"
             value={String(report.noMatch)}
           />
-          <Row label="Spärrade (429/403/202)" value={String(report.blocked)} />
+          <Row label="Spärrade (429/403/405/202)" value={String(report.blocked)} />
         </dl>
         {overSuspectedLimit && (
           <p className="mt-2 text-amber-700">

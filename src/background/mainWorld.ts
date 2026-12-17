@@ -31,7 +31,7 @@ import type {
  *
  * Varje GRUPP är ett enda anrop (butik + sökfras) som kan besvara flera varor.
  * Tempot är lågt och jämnt: högst `maxConcurrent` samtidiga och minst `minGapMs`
- * mellan två anropsstarter. Vid första spärren (429/403/202) startas inga fler
+ * mellan två anropsstarter. Vid första spärren (429/403/405/202) startas inga fler
  * anrop – resterande grupper får `at: 0` och räknas som "ej kontrollerade".
  */
 export async function iframeLookupInMainWorld(
@@ -83,7 +83,7 @@ export async function iframeLookupInMainWorld(
 
         const resp = await fetch(url, { credentials: "include" });
         // Spara statusen direkt – även för misslyckade svar – så att "spärrad"
-        // (429/403/202) kan skiljas från "varan saknas" (200 utan träff).
+        // (429/403/405/202) kan skiljas från "varan saknas" (200 utan träff).
         const retryAfterRaw = resp.headers.get("retry-after") ?? undefined;
         const waf = resp.headers.get("x-amzn-waf-action") ?? undefined;
         for (let k = 0; k < group.items.length; k++) {
@@ -93,7 +93,12 @@ export async function iframeLookupInMainWorld(
           if (waf) r.waf = waf;
         }
         // Samma lista som BLOCKED_STATUSES i callLog.ts (kan inte importeras hit).
-        if (resp.status === 429 || resp.status === 403 || resp.status === 202) {
+        if (
+          resp.status === 429 ||
+          resp.status === 403 ||
+          resp.status === 405 ||
+          resp.status === 202
+        ) {
           stopped = true;
           break;
         }
@@ -229,7 +234,7 @@ export async function readProductEntitiesInMainWorld(
   /**
    * maxSearches: högsta antal fallback-sökningar (platser som budgeten reserverat).
    * minGapMs: minsta avstånd mellan två sökningar. Sökningarna körs en i taget och
-   * avbryts vid första spärren (429/403/202).
+   * avbryts vid första spärren (429/403/405/202).
    */
   options: { maxSearches: number; minGapMs: number }
 ): Promise<{
@@ -321,7 +326,12 @@ export async function readProductEntitiesInMainWorld(
         status = resp.status;
         retryAfterRaw = resp.headers.get("retry-after") ?? undefined;
         waf = resp.headers.get("x-amzn-waf-action") ?? undefined;
-        if (resp.status === 429 || resp.status === 403 || resp.status === 202) {
+        if (
+          resp.status === 429 ||
+          resp.status === 403 ||
+          resp.status === 405 ||
+          resp.status === 202
+        ) {
           calls.push({
             kind: "entity_lookup",
             status,
@@ -379,7 +389,7 @@ export async function readProductEntitiesInMainWorld(
  * Token och version läses ur sidans tillstånd och loggas eller returneras aldrig.
  *
  * Tempot är jämnt: högst `maxConcurrent` samtidiga och minst `minGapMs` mellan två
- * anropsstarter. Vid första spärren (429/403/202) startas inga fler anrop.
+ * anropsstarter. Vid första spärren (429/403/405/202) startas inga fler anrop.
  */
 export async function decorateInMainWorld(
   groups: DecorateGroup[],
@@ -444,7 +454,12 @@ export async function decorateInMainWorld(
           break;
         }
         // Samma lista som BLOCKED_STATUSES i callLog.ts (kan inte importeras hit).
-        if (resp.status === 429 || resp.status === 403 || resp.status === 202) {
+        if (
+          resp.status === 429 ||
+          resp.status === 403 ||
+          resp.status === 405 ||
+          resp.status === 202
+        ) {
           stopped = true;
           break;
         }

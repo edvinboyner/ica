@@ -7,7 +7,7 @@
  *   2. samlar anrop under en operation (createCallRecorder),
  *   3. bygger en sammanfattning (CallReport) som popupen visar.
  *
- * Viktig distinktion: "spärrad" (429/403/202) är något annat än "varan saknas"
+ * Viktig distinktion: "spärrad" (429/403/202/405) är något annat än "varan saknas"
  * (HTTP 200 men sökningen gav ingen träff). Tidigare sväljdes båda tyst.
  */
 
@@ -23,7 +23,7 @@ export type CallKind =
 /** Utfall på HTTP-nivå. */
 export type CallOutcome =
   | "ok" // 2xx (utom 202)
-  | "blocked" // 429, 403 eller 202 – troligen spärr/utmaning
+  | "blocked" // 429, 403, 202 eller 405 – troligen spärr/utmaning (captcha)
   | "auth" // 401 – ej inloggad
   | "not_found" // 404
   | "error"; // nätverksfel, 5xx, övriga 4xx, oläsbart svar
@@ -32,7 +32,7 @@ export type CallOutcome =
  * Utfall för en enskild varuuppslagning. Skiljer "spärrad" från "varan saknas".
  *  - found:    träff med pris
  *  - no_match: HTTP 200 men ingen träff → varan saknas på riktigt
- *  - blocked:  429/403/202 → vi vet inte om varan finns
+ *  - blocked:  429/403/202/405 → vi vet inte om varan finns
  *  - error:    nätverksfel/5xx/oläsbart → vi vet inte om varan finns
  *  - not_checked: ingen uppslagning gjordes (t.ex. ingen ICA-flik öppen)
  */
@@ -43,8 +43,15 @@ export type LookupStatus =
   | "error"
   | "not_checked";
 
-/** Statuskoder som vi tolkar som att ICA spärrar/utmanar oss. */
-export const BLOCKED_STATUSES: readonly number[] = [202, 403, 429];
+/**
+ * Statuskoder som vi tolkar som att ICA spärrar/utmanar oss.
+ *
+ * 405 ingår sedan körningen 2026-12-17: 44 decorate-anrop gick bra (200) och därefter
+ * svarade ICA 405 på samma PUT-anrop medan en captcha visades i webbläsaren. AWS WAF
+ * svarar så på fetch/XHR när en captcha krävs. Att 405 räknades som vanligt fel gjorde
+ * att tillägget fortsatte skicka ytterligare 20 anrop in i captchan.
+ */
+export const BLOCKED_STATUSES: readonly number[] = [202, 403, 405, 429];
 
 /** Status 0 används när inget giltigt HTTP-svar fanns (nätverksfel, oläsbar body). */
 export const NO_RESPONSE_STATUS = 0;
@@ -196,7 +203,7 @@ export function mergeCallLog(
 
 /** Var i anropsföljden den första spärren kom – bevismaterial för/mot gränsen. */
 export interface FirstBlock {
-  /** Statuskoden på det första spärrade anropet (429, 403 eller 202) */
+  /** Statuskoden på det första spärrade anropet (429, 403, 405 eller 202) */
   status: number;
   /** Antal anrop i den här körningen som startat före det spärrade anropet */
   callsBefore: number;
@@ -239,7 +246,7 @@ export interface CallReport {
   /** Antal per statuskod ("200", "429", "0" = inget giltigt svar) */
   byStatus: Record<string, number>;
   byOutcome: Record<CallOutcome, number>;
-  /** Anrop klassade som spärr (429/403/202) */
+  /** Anrop klassade som spärr (429/403/405/202) */
   blocked: number;
   /** Sökningar som svarade 200 utan träff – varan saknas på riktigt */
   noMatch: number;

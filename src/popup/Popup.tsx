@@ -546,7 +546,7 @@ function humanizeError(code: string): string {
     const status = Number(paused[3]);
     return `Pausad efter spärr från ICA${status ? ` (HTTP ${status})` : ""}.${when}`;
   }
-  // Spärr (429/403/202) – inte samma sak som utloggning. 403 är tvetydigt.
+  // Spärr (429/403/405/202) – inte samma sak som utloggning. 403 är tvetydigt.
   const blocked = code?.match(/BLOCKED_HTTP_(\d{3})/);
   if (blocked) {
     return blocked[1] === "403"

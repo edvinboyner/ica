@@ -370,6 +370,31 @@ describe("spärr under körningen", () => {
     expect(budget.blockedUntil - Date.now()).toBeGreaterThan(110_000); // Retry-After 120 s
   });
 
+  it("405 + captcha mitt i körningen (som i den verkliga loggen) stoppar och pausar direkt", async () => {
+    // Verkligt förlopp 2026-12-17: 45 anrop gick bra, sedan svarade ICA 405 med waf=captcha.
+    // Förut räknades 405 som vanligt fel, så tillägget skickade ytterligare 20 anrop in i captchan.
+    let n = 0;
+    route(30, (u) => {
+      if (!isDecorate(u)) return undefined;
+      n += 1;
+      return n > 10 ? res(405, "", { "x-amzn-waf-action": "captcha" }) : undefined;
+    });
+    const resp = await compare();
+    expect(resp.type).toBe("COMPARISON_RESULT"); // de första butikerna räcker som delresultat
+    expect(resp.data.stores.length).toBeLessThanOrEqual(10);
+
+    const r = await report();
+    expect(r.blocked).toBeGreaterThanOrEqual(1);
+    expect(r.firstBlock).toMatchObject({ status: 405 });
+    expect(r.pausedUntil).toBeGreaterThan(Date.now());
+    // Stannade vid första 405 (högst samtidighetsgränsen 2), skickade inte alla 29 butiker
+    expect(callsTo(DECORATE)).toBeLessThanOrEqual(12);
+    expect((env.local.budgetState as any).circuit).toBe("open");
+    // Inget 405-svar får hamna i cachen
+    const cached = Object.values(env.local.decCache ?? {});
+    expect(cached).toEqual([]);
+  });
+
   it("nästa jämförelse under pausen skickar INGA anrop och visar pausmeddelande", async () => {
     route(4, (u) => (isDecorate(u) ? res(429) : undefined));
     await compare();

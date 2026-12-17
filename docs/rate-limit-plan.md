@@ -341,3 +341,23 @@ Tester (mockade svar, inga ICA-anrop): `decorate.test.ts`, `decorateInMainWorld`
 `mainWorld.test.ts`, prisuppslagscache i `priceCache.test.ts`, och hela körningen i
 `serviceWorker.integration.test.ts` (40 butiker = 42 anrop, kampanj i annan butik, spärr,
 CSRF-fel, saknad vara, ingen ICA-flik).
+
+## Första riktiga decorate-körningen: captcha vid anrop 46 (2026-12-17)
+
+Användarens logg (66 anrop, 1 butikslista + 1 korg + 64 decorate), tempo 3 s mellan anrop:
+
+| Anrop | Tid från start | Resultat |
+|---|---|---|
+| 1–47 (korg, butikslista, 45 decorate) | 0–141 s | 200 |
+| 48–67 (20 decorate) | 144–197 s | **405**, `x-amzn-waf-action: captcha` |
+
+- **Gränsen låg vid ca 46 anrop på ca 2,4 min (≈19/min)**; den tidigare mätningen (100/5 min) gav
+  också captcha. Ett jämnt tempo på 12/min har körts utan captcha. Exakt gräns fortfarande okänd.
+- **Captcha visas som HTTP 405** (AWS WAF svarar så på fetch/XHR när en captcha krävs), inte 429/403.
+  405 räknades som vanligt fel → tillägget fortsatte skicka 20 anrop in i captchan och rapporten
+  visade "Spärrade: 0". **Rättat:** 405 ingår nu i `BLOCKED_STATUSES` (kretsbrytaren öppnas, körningen
+  stoppar direkt) och i de tre injicerade funktionerna.
+- **Budget tillbaka till 60 anrop/5 min med 5 s mellan anrop** (12/min). Första körningen mot alla
+  64 butiker tar då ca 5,5 min; därefter hämtas bara det som saknas i cachen (6 h).
+- De 45 lyckade butikerna ligger i `decCache:*`, så en omkörning efter captchan behöver bara
+  butikslista, korg och de ca 19 saknade butikerna.

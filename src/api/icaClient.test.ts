@@ -58,7 +58,7 @@ describe("apiFetch via fetchStoresForZip: statuskoder", () => {
     expect(recorder.records()).toMatchObject([{ kind: "stores", status: 200, outcome: "ok" }]);
   });
 
-  it.each([429, 403, 202])("%i ger BLOCKED_HTTP_%i (inte NOT_LOGGED_IN) och loggas som spärrad", async (status) => {
+  it.each([429, 403, 405, 202])("%i ger BLOCKED_HTTP_%i (inte NOT_LOGGED_IN) och loggas som spärrad", async (status) => {
     fetchMock.mockResolvedValue(res(status));
     const recorder = createCallRecorder();
     const err = await fetchStoresForZip("12345", { recorder }).catch((e: unknown) => e);

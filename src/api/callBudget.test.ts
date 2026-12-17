@@ -98,7 +98,7 @@ describe("planAcquire (rena funktioner)", () => {
 describe("applyResult – spärrbrytaren", () => {
   const c = cfg();
 
-  it.each([429, 403, 202])("status %i öppnar kretsen", (status) => {
+  it.each([429, 403, 405, 202])("status %i öppnar kretsen", (status) => {
     const s = applyResult(initialBudgetState(), T0, c, status);
     expect(s.circuit).toBe("open");
     expect(s.blockedUntil).toBe(T0 + c.cooldownBaseMs);

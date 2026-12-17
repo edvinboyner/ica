@@ -55,7 +55,7 @@ describe("iframeLookupInMainWorld: statuskoder", () => {
     expect(r).toMatchObject({ status: 200, matched: false, available: false, price: null });
   });
 
-  it.each([429, 403, 202])("%i registreras som status %i och matched=false", async (status) => {
+  it.each([429, 403, 405, 202])("%i registreras som status %i och matched=false", async (status) => {
     fetchMock.mockResolvedValue(res(status, product()));
     const [r] = await iframeLookupInMainWorld([group()], FAST);
     expect(r).toMatchObject({ status, matched: false, available: false });
@@ -361,7 +361,7 @@ describe("decorateInMainWorld", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it.each([429, 403, 202])("%i (spärr) stoppar fler anrop och sparar Retry-After", async (status) => {
+  it.each([429, 403, 405, 202])("%i (spärr) stoppar fler anrop och sparar Retry-After", async (status) => {
     fetchMock.mockResolvedValue(res(status, {}, { "retry-after": "120", "x-amzn-waf-action": "captcha" }));
     const { calls } = await decorateInMainWorld([dGroup("a"), dGroup("b"), dGroup("c")], {
       maxConcurrent: 1,

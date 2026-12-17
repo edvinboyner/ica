@@ -21,6 +21,7 @@ describe("classifyStatus", () => {
     [204, "ok"],
     [202, "blocked"], // fetch räknar 202 som ok, men det är ingen produktlista
     [403, "blocked"],
+    [405, "blocked"], // AWS WAF captcha på fetch/XHR (observerat 2026-12-17)
     [429, "blocked"],
     [401, "auth"],
     [404, "not_found"],
@@ -38,7 +39,7 @@ describe("lookupStatusFor – spärrad är inte samma sak som saknas", () => {
   it("200 utan träff → no_match (varan saknas på riktigt)", () => {
     expect(lookupStatusFor({ kind: "search", status: 200, at: 1, matched: false })).toBe("no_match");
   });
-  it.each([429, 403, 202])("%i → blocked, inte no_match", (status) => {
+  it.each([429, 403, 405, 202])("%i → blocked, inte no_match", (status) => {
     expect(lookupStatusFor({ kind: "search", status, at: 1, matched: false })).toBe("blocked");
   });
   it.each([500, 0, 401])("%i → error", (status) => {

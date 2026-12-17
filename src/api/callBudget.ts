@@ -11,7 +11,7 @@
  *
  * Tillstånd:
  *   closed    – normalt; glidande fönster (limit anrop / windowMs) + minsta avstånd
- *   open      – spärr upptäckt (429/403/202): INGA anrop alls tills blockedUntil
+ *   open      – spärr upptäckt (429/403/405/202): INGA anrop alls tills blockedUntil
  *   half_open – nedkylningen är slut: exakt ETT provanrop tillåts. Lyckas det
  *               stängs kretsen; blir det spärr igen öppnas den med dubbel väntan.
  */
@@ -41,16 +41,17 @@ export interface BudgetConfig {
 }
 
 /**
- * OBS: 100 anrop per 5 min (ett anrop var 3:e sekund = 20/min) är ett MÄTLÄGE som
- * användaren valde 2026-12-17 för att se om ICA spärrar. Det ligger över den
- * misstänkta (obekräftade) gränsen ~80/5 min. Första spärren stoppar allt utan nytt
+ * Uppmätt 2026-12-17 (användarens egen körning): ett anrop var 3:e sekund (20/min)
+ * gav captcha (HTTP 405 + x-amzn-waf-action: captcha) efter 46 anrop på 144 s.
+ * Ett jämnt tempo på 12/min (ett anrop var 5:e sekund, 60 per 5 min) har tidigare
+ * körts utan captcha. Standarden är därför 60 per 5 min med 5 s mellan anropen.
+ * Den faktiska gränsen är fortfarande okänd; första spärren stoppar allt utan nytt
  * försök och sänker budgeten till 80 % av antalet anrop (passiv inlärning).
- * Tidigare standard: limit 60, minGapMs 1000. Justera här när riktiga siffror finns.
  */
 export const DEFAULT_BUDGET_CONFIG: BudgetConfig = {
-  limit: 100,
+  limit: 60,
   windowMs: 5 * 60 * 1000,
-  minGapMs: 3000,
+  minGapMs: 5000,
   cooldownBaseMs: 5 * 60 * 1000,
   cooldownMaxMs: 30 * 60 * 1000,
   maxWaitMs: 15 * 60 * 1000,
@@ -197,7 +198,7 @@ export function cooldownMs(
 }
 
 /**
- * Tar emot ett svar. 429/403/202 öppnar kretsen; ett lyckat provanrop stänger den.
+ * Tar emot ett svar. 429/403/405/202 öppnar kretsen; ett lyckat provanrop stänger den.
  * Fler spärrsvar från samma burst medan kretsen redan är öppen dubblar INTE väntan,
  * och lyckade svar som anländer sent (anrop som var på väg) stänger den inte.
  */

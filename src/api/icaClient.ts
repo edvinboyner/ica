@@ -42,7 +42,7 @@ export class IcaHttpError extends Error {
  * Gemensam fetch-wrapper. Varje anrop går först via budgeten (kan kasta
  * BudgetPausedError vid paus) och loggas sedan – även misslyckade.
  *   401            → NOT_LOGGED_IN
- *   429 / 403 / 202 → BLOCKED_HTTP_<status> (öppnar budgetens spärrbrytare)
+ *   429 / 403 / 405 / 202 → BLOCKED_HTTP_<status> (öppnar budgetens spärrbrytare)
  *   övrigt !ok      → HTTP <status>
  */
 async function apiFetch<T>(
