@@ -361,3 +361,34 @@ Användarens logg (66 anrop, 1 butikslista + 1 korg + 64 decorate), tempo 3 s me
   64 butiker tar då ca 5,5 min; därefter hämtas bara det som saknas i cachen (6 h).
 - De 45 lyckade butikerna ligger i `decCache:*`, så en omkörning efter captchan behöver bara
   butikslista, korg och de ca 19 saknade butikerna.
+
+## Cache av rådata, fyllnad ur historik, delresultat (2026-12-17, natt)
+
+Utvecklat utan att köra något mot ICA (allt med mockade svar, 290 tester).
+
+1. **Cachen håller RÅDATA per (butik, productId)** (`decCache:<butik>`, 6 h): hyllpris, aktuellt pris och
+   kampanjtexter. Priset för det antal som gäller räknas om lokalt, så **ändrad mängd i korgen
+   kostar 0 anrop** (förut: nytt anrop per butik eftersom nyckeln innehöll antalet).
+2. **Fyllnad ur historiken (`itemHistory.ts`):** ett decorate-anrop kostar lika mycket för 3 som för 24 id.
+   När en butiks cache saknar få varor fylls sista anropet upp med högst 12 varor ur användarens
+   korghistorik (senast sedda först, max 150 varor, glöms efter 60 dagar). De hämtas alltså i förväg
+   utan ett enda extra anrop och är gratis nästa gång de läggs i korgen. Fyllnadsvaror ingår aldrig i
+   jämförelsen och räknas inte som "saknas". Historiken fylls av körningen och av korgkontrollen.
+   *Obekräftat mot ICA:* att ICA accepterar fler id än korgens (24 har setts i ICA:s egna anrop).
+3. **Delresultat:** efter varje batch om 6 anrop (och före första anropet, från cachen) publiceras ett
+   delresultat i `chrome.storage.session.comparisonPartial`; popupen visar "Delresultat: N av M butiker
+   jämförda, billigast hittills …". Ett färdigt/pausat resultat har `pendingStores` med orsak
+   (`not_reached`, `blocked`, `error`) och `storesTotal`; popupen listar dem ("Visa butiker som inte
+   jämförts") och säger att billigast/besparing bara gäller de jämförda.
+4. **Butiksordning:** `storeRanking` (lokalt) sparar förra jämförelsens prisordning; nästa körning hämtar
+   hemmabutiken först, sedan butikerna i den ordningen (billigast först) – delresultatet blir
+   användbart tidigt och en avbruten körning har hunnit med de mest lovande butikerna.
+5. **Utan ICA-flik** visas det som finns i cachen (resterande butiker som `not_reached` och en
+   gul rad) i stället för ett fel – felet `NO_ICA_TAB` kommer bara om cachen är helt tom.
+6. **Pausad omkörning** tar inte bort resultatet: knappen visar "Pausad till HH:MM", och ett fel vid
+   omkörning visas som en rad ovanför det senaste resultatet.
+7. Captcha (HTTP 405 med `waf: captcha`) stoppar alla anrop direkt (se ovan); batcharna är små (6 anrop)
+   så stoppet sker snabbt och delresultatet hinner publiceras.
+
+**Ej gjort / idéer:** bakgrundsförvärmning med egna anrop (kräver att ICA:s gräns är känd – fyllnaden
+ovan ger det mesta av nyttan utan extra anrop); "tvinga uppdatering" av cachen; butiksval.

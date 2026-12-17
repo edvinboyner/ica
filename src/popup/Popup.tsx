@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import StoreComparison from "./StoreComparison";
 import CallReportPanel from "./CallReportPanel";
+import PartialResultsPanel from "./PartialResultsPanel";
 import type { CallReport } from "../api/callLog";
 import type { BudgetState } from "../api/callBudget";
 import type {
   ComparisonResult,
   RebuildSessionState,
   ComparisonProgressState,
+  PartialComparison,
 } from "../api/types";
 
 type View = "idle" | "loading" | "result" | "error";
@@ -30,6 +32,10 @@ export default function Popup() {
     useState<ComparisonProgressState | null>(null);
   // Anropslogg från senaste körningen (sparas av service workern)
   const [callReport, setCallReport] = useState<CallReport | null>(null);
+  // Delresultat medan jämförelsen pågår (publiceras av service workern efter varje batch)
+  const [partial, setPartial] = useState<PartialComparison | null>(null);
+  // Fel från en omkörning medan ett tidigare resultat finns kvar (resultatet ska inte försvinna)
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   // Budgetens tillstånd: när en spärr pausat alla anrop (epoch ms) och vilken status som utlöste den
   const [pause, setPause] = useState<{ until: number; status: number | null } | null>(null);
 
@@ -157,6 +163,9 @@ export default function Popup() {
       if (changes.callReport) {
         setCallReport((changes.callReport.newValue as CallReport) ?? null);
       }
+      if (changes.comparisonPartial) {
+        setPartial((changes.comparisonPartial.newValue as PartialComparison) ?? null);
+      }
       if (changes.comparisonProgress) {
         const progress =
           (changes.comparisonProgress.newValue as ComparisonProgressState) ??
@@ -189,10 +198,11 @@ export default function Popup() {
 
   useEffect(() => {
     if (view !== "loading") return;
-    chrome.storage.session.get("comparisonProgress", (r) => {
+    chrome.storage.session.get(["comparisonProgress", "comparisonPartial"], (r) => {
       if (r.comparisonProgress) {
         setComparisonProgress(r.comparisonProgress as ComparisonProgressState);
       }
+      if (r.comparisonPartial) setPartial(r.comparisonPartial as PartialComparison);
     });
   }, [view]);
 
@@ -216,7 +226,9 @@ export default function Popup() {
 
     setView("loading");
     setError(null);
+    setRefreshError(null);
     setComparisonProgress(null);
+    setPartial(null);
     chrome.storage.session.get("comparisonProgress", (r) => {
       if (r.comparisonProgress) {
         setComparisonProgress(r.comparisonProgress as ComparisonProgressState);
@@ -238,7 +250,15 @@ export default function Popup() {
           setView("result");
         } else {
           setError(humanizeError(resp.error));
-          setView("error");
+          // Finns ett tidigare resultat visas det kvar, med felet som en rad ovanför –
+          // det som redan jämförts ska inte försvinna för att en omkörning pausades.
+          if (result) {
+            setRefreshError(humanizeError(resp.error));
+            setView("result");
+          } else {
+            setError(humanizeError(resp.error));
+            setView("error");
+          }
         }
       }
     );
@@ -290,7 +310,10 @@ export default function Popup() {
         )}
 
         {view === "loading" && (
-          <ComparisonLoadingPanel progress={comparisonProgress} />
+          <>
+            <ComparisonLoadingPanel progress={comparisonProgress} />
+            <PartialResultsPanel partial={partial} />
+          </>
         )}
 
         {view === "error" && (
@@ -308,6 +331,12 @@ export default function Popup() {
           </div>
         )}
 
+        {view === "result" && refreshError && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+            Omkörningen avbröts: {refreshError} Resultatet nedan är det senaste som hämtades.
+          </div>
+        )}
+
         {view === "result" && result && (
           <StoreComparison
             result={result}
@@ -315,6 +344,7 @@ export default function Popup() {
             cartStale={cartStale}
             comparisonUpdatedAt={comparisonUpdatedAt}
             onRefreshComparison={runComparison}
+            pausedUntil={pause?.until ?? null}
             liveStoreId={storeId}
           />
         )}

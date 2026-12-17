@@ -6,6 +6,8 @@ import type {
   RebuildSessionState,
 } from "../api/types";
 import { isUnverified, type LookupStatus } from "../api/callLog";
+import PendingStoresPanel from "./PendingStoresPanel";
+import { summarizeResult } from "../utils/resultSummary";
 
 /** Text för varor som inte kunde kontrolleras (vi vet alltså inte om de saknas). */
 const UNVERIFIED_LABEL: Partial<Record<LookupStatus, string>> = {
@@ -102,6 +104,7 @@ export default function StoreComparison({
   comparisonUpdatedAt,
   onRefreshComparison,
   liveStoreId,
+  pausedUntil,
 }: {
   result: ComparisonResult;
   rebuildState: RebuildSessionState | null;
@@ -109,6 +112,8 @@ export default function StoreComparison({
   comparisonUpdatedAt: number | null;
   onRefreshComparison: () => void;
   liveStoreId: string | null;
+  /** När anrop pausats (spärr): tidpunkt då de får prövas igen, annars null */
+  pausedUntil: number | null;
 }) {
   const { cartItems, stores, currentStoreId, cheapestStoreId, savingVsCurrent, actualCartTotal } =
     result;
@@ -123,6 +128,15 @@ export default function StoreComparison({
   // by having a lower total due to missing prices).
   const cheapestStore = stores.find((s) => s.storeId === cheapestStoreId);
   const cheapestPrice = cheapestStore?.totalPrice;
+  // När butiker återstår är "billigast" bara billigast bland de jämförda – säg det.
+  const summary = summarizeResult(result);
+  const { isPartial, compared, total } = summary;
+  // En spärr pausar alla anrop: knappen för omkörning är avstängd tills tiden gått ut.
+  const isPaused = pausedUntil !== null && pausedUntil > Date.now();
+  const pauseClock =
+    pausedUntil !== null
+      ? new Date(pausedUntil).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" })
+      : "";
 
   // Savings relative to where the user is now (0 if they're already at cheapest).
   const displaySaving =
@@ -181,12 +195,15 @@ export default function StoreComparison({
           <button
             type="button"
             onClick={onRefreshComparison}
-            className="text-xs font-semibold text-amber-900 underline hover:text-amber-950"
+            disabled={isPaused}
+            className="text-xs font-semibold text-amber-900 underline hover:text-amber-950 disabled:no-underline disabled:opacity-50"
           >
-            Kör om jämförelse
+            {isPaused ? `Pausad till ${pauseClock}` : "Kör om jämförelse"}
           </button>
         </div>
       )}
+
+      <PendingStoresPanel result={result} />
 
       {updatedLabel && (
         <div className="flex items-center justify-between text-xs text-gray-500">
@@ -194,9 +211,10 @@ export default function StoreComparison({
           <button
             type="button"
             onClick={onRefreshComparison}
-            className="font-medium text-[#e3000b] hover:underline"
+            disabled={isPaused}
+            className="font-medium text-[#e3000b] hover:underline disabled:text-gray-400 disabled:no-underline"
           >
-            Uppdatera
+            {isPaused ? `Pausad till ${pauseClock}` : summary.isPartial ? "Fortsätt hämta" : "Uppdatera"}
           </button>
         </div>
       )}
@@ -208,7 +226,9 @@ export default function StoreComparison({
             <span className="text-2xl font-bold text-green-700">
               {formatPrice(displaySaving)} kr
             </span>
-            <span className="text-sm text-green-600">att spara</span>
+            <span className="text-sm text-green-600">
+              att spara{isPartial ? ` (bland ${compared} av ${total} butiker)` : ""}
+            </span>
           </div>
           <p className="text-xs text-green-700">
             Handla hos{" "}
@@ -225,7 +245,9 @@ export default function StoreComparison({
       ) : (
         <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 space-y-1">
           <p className="text-sm font-medium text-blue-800">
-            {isTiedWithCheapest
+            {isPartial
+              ? `Hittills är du i den billigaste av de ${compared} jämförda butikerna.`
+              : isTiedWithCheapest
               ? "Du handlar i en av de billigaste butikerna!"
               : "Du handlar redan i den billigaste butiken!"}
           </p>
