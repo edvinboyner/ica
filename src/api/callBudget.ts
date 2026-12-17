@@ -40,10 +40,17 @@ export interface BudgetConfig {
   probeTimeoutMs: number;
 }
 
+/**
+ * OBS: 100 anrop per 5 min (ett anrop var 3:e sekund = 20/min) är ett MÄTLÄGE som
+ * användaren valde 2026-12-17 för att se om ICA spärrar. Det ligger över den
+ * misstänkta (obekräftade) gränsen ~80/5 min. Första spärren stoppar allt utan nytt
+ * försök och sänker budgeten till 80 % av antalet anrop (passiv inlärning).
+ * Tidigare standard: limit 60, minGapMs 1000. Justera här när riktiga siffror finns.
+ */
 export const DEFAULT_BUDGET_CONFIG: BudgetConfig = {
-  limit: 60,
+  limit: 100,
   windowMs: 5 * 60 * 1000,
-  minGapMs: 1000,
+  minGapMs: 3000,
   cooldownBaseMs: 5 * 60 * 1000,
   cooldownMaxMs: 30 * 60 * 1000,
   maxWaitMs: 15 * 60 * 1000,

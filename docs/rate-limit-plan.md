@@ -42,6 +42,13 @@ Byggt efter steg 2 (2026-12-17, på användarens begäran "gör bara så att det
   automatiserad åtkomst; avsnitt 1.2 ger butiken rätt att spärra konton vid
   "otillbörligt beteende" som "försvårar" nätbutiken eller "orsakar skada".
 
+**Mätläge 2026-12-17:** på användarens begäran är budgeten satt till 100 anrop/5 min
+(≈ 20/min, ett anrop var 3:e sekund) i `DEFAULT_BUDGET_CONFIG` för att se om ICA
+spärrar. Det ligger över den misstänkta gränsen ~80/5 min. Första spärren stoppar allt
+utan nytt försök och sänker budgeten till 80 % av antalet anrop. Förvärmning (lokal,
+i bakgrunden medan korgen byggs) är beslutad men inte byggd; den ska ha en egen,
+lägre takt (förslag ≈ 15 anrop/5 min).
+
 ## Bakgrund och hypotes
 
 Hypotes (OBEKRÄFTAD): ICA har infört en gräns på runt 80 API-anrop per 5 minuter.
