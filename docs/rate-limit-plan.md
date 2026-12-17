@@ -263,7 +263,7 @@ Källa: användaren klistrade in ICA-sidans egen `PUT /stores/{id}/api/webproduc
 (förfrågan + svar, hemmabutiken). Inga cookies/tokens ingår i det som sparas här.
 
 - **Request-kropp = ren JSON-lista med `productId` (UUID)**, t.ex. 24 id:n i ett anrop.
-  (Alltså var vårt första konsoltest rätt formad; 403 där berodde sannolikt på WAF-flaggad session.)
+  (Vårt första konsoltest hade rätt kropp; 403 berodde på saknade CSRF-huvuden, se nedan.)
 - **Svar** `{ products[], missedPromotions[], restrictedGroups }`. Per produkt: `productId`,
   `retailerProductId`, `name`, `price.amount`, `unitPrice`, `available`, `promotions[]`.
 - `promotions[]` innehåller `promoId`, `description` (text, t.ex. "3 för 45 kr", "2 för 249 kr"),
@@ -276,3 +276,25 @@ Källa: användaren klistrade in ICA-sidans egen `PUT /stores/{id}/api/webproduc
 - **Konsekvens om (2) håller:** en jämförelse kan kosta ~1 anrop per butik (≈64) i stället
   för katalog + per-vara-sökningar. Ska verifieras med ETT manuellt anrop i användarens egen
   webbläsare innan något byggs. Inga bypass-metoder; mockade svar i tester.
+
+## Fynd 2: 403 var ett CSRF-fel, och decorate ger butiksspecifika priser (2026-12-17)
+
+- **403 på decorate = `ecom-csrf-failure: true`** (tomt svar, CloudFront-felsida), inte WAF/spärr.
+  Sidans egna anrop skickar `X-CSRF-TOKEN` (från `window.__INITIAL_STATE__.session.csrf.token`),
+  `ecom-request-source: web` och `ecom-request-source-version` (`...session.metadata.assetVersion`).
+  Tilläggets `applyCartInMainWorld` skickar redan dessa. Användarens session var alltså inte flaggad.
+- Med korrekta huvuden, samma tre produkter (manuellt, läsande, 1 anrop per butik):
+
+  | Produkt | Hemmabutik 1003408 | Annan butik 1004501 |
+  |---|---|---|
+  | Tomatpuré 200g ICA | 18.65 (3 för 45 kr) | 18.40 (inga kampanjer) |
+  | Tortilla | 11.90 (2 för 22 kr) | 12.30 (inga kampanjer) |
+  | Tonfisk i vatten | 17.90 (6 för 99 kr) | 18.45 (inga kampanjer) |
+
+- **Slutsats 1 (säker):** decorate returnerar butikens egna hyllpriser även för en annan butik
+  => ordinarie pris för hela korgen ≈ 1 anrop/butik.
+- **Öppet:** kampanjer kom bara för hemmabutiken. Antingen saknar 1004501 just de kampanjerna,
+  eller så returneras `promotions[]` bara för användarens aktuella butik. Avgörs genom att
+  jämföra med tilläggets cachade sökresultat (`srchCache:1004501`, inga nya ICA-anrop) eller
+  med en annan butik av samma format. Tills dess får decorate **inte** ersätta per-vara-sökning
+  för kampanj-/Stammis-varor (kvalitetskravet: samma rabatter i alla butiker).
