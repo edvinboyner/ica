@@ -1,3 +1,5 @@
+import type { LookupStatus } from "./callLog";
+
 // Store API types
 export interface StoreResponse {
   forHomeDelivery: Store[];
@@ -84,6 +86,12 @@ export interface StorePrice {
     /** Original price before discount, if any */
     ordinaryPrice: number | null;
     available: boolean;
+    /**
+     * Varför varan inte fick något pris. Sätts bara när varan är otillgänglig och
+     * skiljer "saknas" (no_match) från "spärrad/fel/ej kontrollerad".
+     * Saknas fältet tolkas det som ett vanligt "saknas" (äldre cache).
+     */
+    lookup?: LookupStatus;
   }[];
   totalPrice: number;
   availableCount: number;

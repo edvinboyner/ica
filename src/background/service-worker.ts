@@ -1,8 +1,20 @@
 import {
   fetchStoresForZip,
   fetchActiveCart,
-  fetchAllProductsForStore,
+  fetchStoreCatalogue,
 } from "../api/icaClient";
+import {
+  buildCallReport,
+  countInWindow,
+  createCallRecorder,
+  lookupStatusFor,
+  mergeCallLog,
+  type CallRecord,
+  type CallRecorder,
+  type CallReport,
+  type LookupStatus,
+  type RawCall,
+} from "../api/callLog";
 import {
   buildProductMatches,
   buildStorePrice,
@@ -118,6 +130,16 @@ async function iframeLookupInMainWorld(
     price: number | null;
     available: boolean;
     maxDealUnits?: number;
+    /**
+     * Rå HTTP-status för sökanropet (0 = inget giltigt svar, t.ex. nätverksfel
+     * eller oläsbar body). Klassificeras i service workern – den här funktionen
+     * körs i sidans MAIN world och kan inte importera något.
+     */
+    status: number;
+    /** Hittades varan i svaret? (false vid 200 utan träff = varan saknas) */
+    matched: boolean;
+    /** Starttid (ms) för anropet, 0 om inget anrop gjordes */
+    at: number;
   }>
 > {
   const MAX_CONCURRENT = 30;
@@ -128,11 +150,17 @@ async function iframeLookupInMainWorld(
     price: number | null;
     available: boolean;
     maxDealUnits?: number;
+    status: number;
+    matched: boolean;
+    at: number;
   }> = jobs.map((j) => ({
     storeId: j.storeId,
     retailerProductId: j.retailerProductId,
     price: null,
     available: false,
+    status: 0,
+    matched: false,
+    at: 0,
   }));
 
   let nextIndex = 0;
@@ -156,10 +184,22 @@ async function iframeLookupInMainWorld(
         const url =
           `/stores/${job.storeId}/api/webproductpagews/v6/product-pages/search` +
           `?q=${q}&maxPageSize=30&maxProductsToDecorate=30&tag=web`;
+        results[i].at = Date.now();
         const resp = await fetch(url, { credentials: "include" });
-        if (!resp.ok) continue;
+        // Spara statusen direkt – även för misslyckade svar – så att "spärrad"
+        // (429/403/202) kan skiljas från "varan saknas" (200 utan träff).
+        results[i].status = resp.status;
+        // 202 räknas som ok av fetch men är ingen produktlista (utmaning/väntan).
+        if (!resp.ok || resp.status === 202) continue;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const data: any = await resp.json();
+        let data: any;
+        try {
+          data = await resp.json();
+        } catch {
+          // 200 med oläsbar body: inget giltigt svar → status 0 (utfall: fel)
+          results[i].status = 0;
+          continue;
+        }
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const products: any[] = (data.productGroups ?? []).flatMap(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -170,7 +210,8 @@ async function iframeLookupInMainWorld(
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           (p: any) => p.retailerProductId === job.retailerProductId
         );
-        if (!match) continue;
+        if (!match) continue; // 200 utan träff: status 200 + matched=false → "saknas"
+        results[i].matched = true;
 
         // Take the lower of price.amount (regular shelf) and price.current.amount
         // (active campaign price), if both are present in the v6 response.
@@ -247,9 +288,13 @@ async function iframeLookupInMainWorld(
           ...(maxDealUnits !== undefined && job.quantity > maxDealUnits
             ? { maxDealUnits }
             : {}),
+          status: results[i].status,
+          matched: true,
+          at: results[i].at,
         };
       } catch {
-        /* leave as { price: null, available: false } */
+        /* nätverksfel: lämna { price: null, available: false }; status förblir 0 om
+           fetch kastade (status sätts först efter ett svar) */
       }
     }
   }
@@ -434,7 +479,12 @@ async function applyCartInMainWorld(
 async function readProductEntitiesInMainWorld(
   productIds: string[],
   storeIdForSearch: string
-): Promise<Array<{ productId: string; retailerProductId: string | null; name: string | null }>> {
+): Promise<{
+  entries: Array<{ productId: string; retailerProductId: string | null; name: string | null }>;
+  /** Rå anropslogg för fallback-sökningarna (klassificeras i service workern) */
+  calls: Array<{ kind: "entity_lookup"; status: number; at: number }>;
+}> {
+  const calls: Array<{ kind: "entity_lookup"; status: number; at: number }> = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const state = (window as any).__INITIAL_STATE__;
 
@@ -493,12 +543,15 @@ async function readProductEntitiesInMainWorld(
     await Promise.all(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       unresolved.map(async (r: any) => {
+        const at = Date.now();
+        let status = 0; // 0 = inget giltigt svar
         try {
           const url =
             `/stores/${storeIdForSearch}/api/webproductpagews/v6/product-pages/search` +
             `?q=${encodeURIComponent(r.productId)}&maxPageSize=5&tag=web`;
           const resp = await fetch(url, { credentials: "include" });
-          if (!resp.ok) return;
+          status = resp.status;
+          if (!resp.ok || resp.status === 202) return;
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const data: any = await resp.json();
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -512,19 +565,29 @@ async function readProductEntitiesInMainWorld(
             r.retailerProductId = match.retailerProductId ?? null;
             if (!r.name) r.name = match.name ?? null;
           }
-        } catch { /* ignore */ }
+        } catch { /* ignore */ } finally {
+          calls.push({ kind: "entity_lookup", status, at });
+        }
       })
     );
   }
 
-  return results;
+  return { entries: results, calls };
 }
 
 // ─── Comparison logic ────────────────────────────────────────────────────────
 
+/** Sidoeffekter på rapporten som runComparison fyller på (läses i handlern). */
+interface ComparisonDiagnostics {
+  /** Butiker där båda sortimentsanropen misslyckades */
+  failedCatalogueStores: number;
+}
+
 async function runComparison(
   storeId: string,
-  zipCode: string
+  zipCode: string,
+  recorder: CallRecorder,
+  diagnostics: ComparisonDiagnostics
 ): Promise<ComparisonResult> {
   await persistComparisonProgress({
     status: "running",
@@ -534,7 +597,7 @@ async function runComparison(
     detail: "Hämtar varukorg…",
   });
 
-  const cartItems = await fetchActiveCart(storeId);
+  const cartItems = await fetchActiveCart(storeId, recorder);
   if (!cartItems.length) {
     throw new Error("EMPTY_CART");
   }
@@ -558,7 +621,11 @@ async function runComparison(
           args: [unenrichedIds, storeId],
         });
         type EntityEntry = { productId: string; retailerProductId: string | null; name: string | null };
-        for (const e of (injected[0]?.result ?? []) as EntityEntry[]) {
+        const entityResult = injected[0]?.result as
+          | { entries: EntityEntry[]; calls: RawCall[] }
+          | undefined;
+        recorder.recordAll(entityResult?.calls ?? []);
+        for (const e of entityResult?.entries ?? []) {
           const item = cartItems.find((i) => i.productId === e.productId);
           if (item) {
             // Update retailerProductId and name independently — a product may
@@ -591,7 +658,7 @@ async function runComparison(
     detail: "Hämtar butiker för ditt postnummer…",
   });
 
-  const stores = await fetchStoresForZip(zipCode);
+  const stores = await fetchStoresForZip(zipCode, recorder);
   if (!stores.length) {
     throw new Error("NO_STORES");
   }
@@ -617,7 +684,10 @@ async function runComparison(
   let bulkCompleted = 0;
   const bulkSettled = await Promise.allSettled(
     stores.map(async (store) => {
-      const products = await fetchAllProductsForStore(store.accountId);
+      const { products, failedCalls } = await fetchStoreCatalogue(store.accountId, recorder);
+      // Båda anropen misslyckades → butiken ser ut att sakna allt (och genererar
+      // dessutom en sökning per vara). Räkna den så att popupen kan varna.
+      if (failedCalls === 2) diagnostics.failedCatalogueStores += 1;
       bulkCompleted += 1;
       await persistComparisonProgress({
         status: "running",
@@ -630,7 +700,7 @@ async function runComparison(
     })
   );
 
-  type BulkEntry = { store: (typeof stores)[number]; products: Awaited<ReturnType<typeof fetchAllProductsForStore>> };
+  type BulkEntry = { store: (typeof stores)[number]; products: Product[] };
   const storeBulkData: BulkEntry[] = bulkSettled
     .filter((r): r is PromiseFulfilledResult<BulkEntry> => r.status === "fulfilled")
     .map((r) => r.value);
@@ -704,8 +774,20 @@ async function runComparison(
   //   2. Slice into batches of ≈ one "round" (one job per store).
   //      After each batch we update the progress counter in session storage
   //      so the popup re-renders with the current count.
-  type IframeResult = { storeId: string; retailerProductId: string; price: number | null; available: boolean; maxDealUnits?: number };
-  const iframeByStore = new Map<string, Map<string, { price: number | null; available: boolean; maxDealUnits?: number }>>();
+  type IframeResult = {
+    storeId: string;
+    retailerProductId: string;
+    price: number | null;
+    available: boolean;
+    maxDealUnits?: number;
+    status: number;
+    matched: boolean;
+    at: number;
+  };
+  const iframeByStore = new Map<
+    string,
+    Map<string, { price: number | null; available: boolean; maxDealUnits?: number; lookup: LookupStatus }>
+  >();
 
   if (iframeJobs.length > 0 && icaTabId !== null) {
     // The search-API lookup handles its own concurrency (30 parallel fetch calls).
@@ -726,9 +808,14 @@ async function runComparison(
       });
       for (const r of (injected[0]?.result ?? []) as IframeResult[]) {
         if (!iframeByStore.has(r.storeId)) iframeByStore.set(r.storeId, new Map());
+        // at === 0: jobbet hann aldrig starta ett anrop → ingen post, ingen uppslagning
+        if (r.at === 0) continue;
+        const raw: RawCall = { kind: "search", status: r.status, at: r.at, matched: r.matched };
+        recorder.record(raw);
         iframeByStore.get(r.storeId)!.set(r.retailerProductId, {
           price: r.price,
           available: r.available,
+          lookup: lookupStatusFor(raw),
           ...(r.maxDealUnits !== undefined ? { maxDealUnits: r.maxDealUnits } : {}),
         });
       }
@@ -770,6 +857,46 @@ async function persistComparisonProgress(state: ComparisonProgressState | null) 
     return;
   }
   await chrome.storage.session.set({ comparisonProgress: state });
+}
+
+// ─── Anropslogg (persisterad) ────────────────────────────────────────────────
+
+/**
+ * Service workern kan stoppas av Chrome mitt i en körning, så den löpande loggen
+ * ligger i chrome.storage.session. Den behövs för att kunna svara på frågan
+ * "hur många anrop har vi gjort de senaste 5 minuterna?" – oavsett vilken
+ * operation (jämförelse, korgkontroll vid popup-öppning) som gjorde dem.
+ */
+const CALL_LOG_KEY = "callLog";
+
+/** Lägger till poster i den persisterade loggen och returnerar hela (beskurna) loggen. */
+async function appendCallLog(added: CallRecord[]): Promise<CallRecord[]> {
+  const raw = await chrome.storage.session.get(CALL_LOG_KEY);
+  const previous = (raw[CALL_LOG_KEY] as CallRecord[] | undefined) ?? [];
+  const merged = mergeCallLog(previous, added, Date.now());
+  await chrome.storage.session.set({ [CALL_LOG_KEY]: merged });
+  return merged;
+}
+
+/**
+ * Avslutar en operations loggning: persisterar posterna, bygger rapporten och
+ * sparar den för popupen (nyckel "callReport") samt skriver en rad i konsolen.
+ */
+async function finalizeCallReport(
+  recorder: CallRecorder,
+  diagnostics: ComparisonDiagnostics
+): Promise<CallReport> {
+  const records = recorder.records();
+  const fullLog = await appendCallLog(records);
+  const now = Date.now();
+  const report = buildCallReport(records, {
+    failedCatalogueStores: diagnostics.failedCatalogueStores,
+    callsLast5Min: countInWindow(fullLog, now),
+    now,
+  });
+  await chrome.storage.session.set({ callReport: report });
+  console.info("[ICA-anrop]", report);
+  return report;
 }
 
 // ─── Message handler ─────────────────────────────────────────────────────────
@@ -865,13 +992,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ stale: false, hasCache: true, uncertain: true });
         return;
       }
-      const cartItems = await fetchActiveCart(storeId);
-      const fp = fingerprintFromCartItems(cartItems);
-      sendResponse({
-        stale: fp !== cache.cartFingerprint,
-        hasCache: true,
-        uncertain: false,
-      });
+      // Korgkontrollen körs varje gång popupen visar ett resultat och räknas mot
+      // anropsgränsen – logga den, och tolka ett fel som "osäkert" i stället för
+      // att lämna popupen utan svar.
+      const recorder = createCallRecorder();
+      try {
+        const cartItems = await fetchActiveCart(storeId, recorder);
+        const fp = fingerprintFromCartItems(cartItems);
+        sendResponse({
+          stale: fp !== cache.cartFingerprint,
+          hasCache: true,
+          uncertain: false,
+        });
+      } catch {
+        sendResponse({ stale: false, hasCache: true, uncertain: true });
+      } finally {
+        await appendCallLog(recorder.records());
+      }
       return;
     }
 
@@ -974,8 +1111,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
 
+      // Ett recorder-objekt per körning: alla anrop loggas, även när körningen
+      // misslyckas (då är rapporten extra viktig – t.ex. vid spärr).
+      const recorder = createCallRecorder();
+      const diagnostics: ComparisonDiagnostics = { failedCatalogueStores: 0 };
       try {
-        const result = await runComparison(storeId, zipCode);
+        const result = await runComparison(storeId, zipCode, recorder, diagnostics);
         await saveComparisonCache({
           timestamp: Date.now(),
           sourceStoreId: storeId,
@@ -987,6 +1128,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const msg = err instanceof Error ? err.message : "UNKNOWN_ERROR";
         sendResponse({ type: "COMPARISON_ERROR", error: msg });
       } finally {
+        await finalizeCallReport(recorder, diagnostics).catch((e) =>
+          console.error("finalizeCallReport failed", e)
+        );
         await persistComparisonProgress(null);
       }
       return;

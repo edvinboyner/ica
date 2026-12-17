@@ -6,6 +6,7 @@ import type {
   StorePrice,
   ComparisonResult,
 } from "../api/types";
+import type { LookupStatus } from "../api/callLog";
 
 /**
  * Returns the effective unit price — the actual price the customer pays.
@@ -64,7 +65,10 @@ export function buildStorePrice(
   store: Store,
   cartItems: ProductMatch[],
   storeProducts: Product[],
-  iframeResults?: Map<string, { price: number | null; available: boolean; maxDealUnits?: number }>
+  iframeResults?: Map<
+    string,
+    { price: number | null; available: boolean; maxDealUnits?: number; lookup?: LookupStatus }
+  >
 ): StorePrice {
   // Key by retailerProductId (stable cross-store identifier)
   const productMap = new Map<string, Product>();
@@ -144,7 +148,18 @@ export function buildStorePrice(
       return { productId: item.productId, price: ir.price, ordinaryPrice: null, available: true };
     }
 
-    return { productId: item.productId, price: null, ordinaryPrice: null, available: false };
+    // Otillgänglig. Förklara varför, så att "spärrad" inte visas som "saknas":
+    //   • sökning gjord → dess utfall (no_match = saknas, blocked/error = okänt)
+    //   • ingen sökning alls för en löslig vara → "not_checked"
+    const lookup: LookupStatus | undefined =
+      ir?.lookup ?? (item.retailerProductId && !ir ? "not_checked" : undefined);
+    return {
+      productId: item.productId,
+      price: null,
+      ordinaryPrice: null,
+      available: false,
+      ...(lookup !== undefined ? { lookup } : {}),
+    };
   });
 
   return {

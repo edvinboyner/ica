@@ -5,6 +5,14 @@ import type {
   RebuildItem,
   RebuildSessionState,
 } from "../api/types";
+import { isUnverified, type LookupStatus } from "../api/callLog";
+
+/** Text för varor som inte kunde kontrolleras (vi vet alltså inte om de saknas). */
+const UNVERIFIED_LABEL: Partial<Record<LookupStatus, string>> = {
+  blocked: "Spärrad",
+  error: "Fel vid hämtning",
+  not_checked: "Ej kontrollerad",
+};
 
 function RebuildProgressPanel({ state }: { state: RebuildSessionState }) {
   if (state.status === "running") {
@@ -292,8 +300,16 @@ function StoreRow({
 
   // Items without retailerProductId can't be cross-store matched — group them
   // into a single summary line instead of repeating "Okänd vara" for every store.
-  const knownMissing = missingItems.filter((item) => !!item.retailerProductId);
+  const lookupOf = (productId: string): LookupStatus | undefined =>
+    store.products.find((sp) => sp.productId === productId)?.lookup;
+  const resolvableMissing = missingItems.filter((item) => !!item.retailerProductId);
   const unknownMissing = missingItems.filter((item) => !item.retailerProductId);
+
+  // Spärrad/fel/ej kontrollerad är INTE "saknas": vi vet inte om varan finns.
+  // Bara varor där sökningen svarade utan träff (eller äldre cache utan lookup)
+  // räknas som saknade.
+  const unverified = resolvableMissing.filter((item) => isUnverified(lookupOf(item.productId)));
+  const knownMissing = resolvableMissing.filter((item) => !isUnverified(lookupOf(item.productId)));
 
   // "saknas" only counts items we could look up but didn't find — not unresolvable items
   // (those are already shown as "kan inte jämföras" and shouldn't double-count as missing).
@@ -346,6 +362,11 @@ function StoreRow({
                       : ""}
                   </p>
                 ))}
+                {unverified.map((item) => (
+                  <p key={item.productId} className="text-[10px] text-red-600 leading-tight">
+                    {UNVERIFIED_LABEL[lookupOf(item.productId) ?? "error"]}: {item.name}
+                  </p>
+                ))}
                 {unknownMissing.length > 0 && (
                   <p className="text-[10px] text-gray-400 leading-tight">
                     {unknownMissing.length} vara{unknownMissing.length > 1 ? "r" : ""} kan inte jämföras
@@ -365,6 +386,11 @@ function StoreRow({
           {missingCount > 0 && (
             <p className="text-[10px] text-amber-600">
               {missingCount} vara{missingCount !== 1 ? "r" : ""} saknas
+            </p>
+          )}
+          {unverified.length > 0 && (
+            <p className="text-[10px] text-red-600">
+              {unverified.length} ej kontrollerad{unverified.length !== 1 ? "e" : ""}
             </p>
           )}
           <button

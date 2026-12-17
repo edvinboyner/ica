@@ -1,0 +1,239 @@
+/**
+ * Anropslogg för ICA-API:erna.
+ *
+ * Modulen är medvetet ren (inga chrome.*-anrop, ingen fetch) så att den går att
+ * enhetstesta. Den gör tre saker:
+ *   1. klassificerar HTTP-statuskoder (ok / spärrad / ej inloggad / saknas / fel),
+ *   2. samlar anrop under en operation (createCallRecorder),
+ *   3. bygger en sammanfattning (CallReport) som popupen visar.
+ *
+ * Viktig distinktion: "spärrad" (429/403/202) är något annat än "varan saknas"
+ * (HTTP 200 men sökningen gav ingen träff). Tidigare sväljdes båda tyst.
+ */
+
+/** Vilken typ av ICA-anrop det gäller. */
+export type CallKind =
+  | "stores" // butikslistan (handla.ica.se)
+  | "cart" // aktiv varukorg
+  | "catalogue" // produktlista per butik (v5 product-pages)
+  | "search" // v6 sök per (butik, vara)
+  | "entity_lookup"; // fallback-sökning för varor utan retailerProductId
+
+/** Utfall på HTTP-nivå. */
+export type CallOutcome =
+  | "ok" // 2xx (utom 202)
+  | "blocked" // 429, 403 eller 202 – troligen spärr/utmaning
+  | "auth" // 401 – ej inloggad
+  | "not_found" // 404
+  | "error"; // nätverksfel, 5xx, övriga 4xx, oläsbart svar
+
+/**
+ * Utfall för en enskild varuuppslagning. Skiljer "spärrad" från "varan saknas".
+ *  - found:    träff med pris
+ *  - no_match: HTTP 200 men ingen träff → varan saknas på riktigt
+ *  - blocked:  429/403/202 → vi vet inte om varan finns
+ *  - error:    nätverksfel/5xx/oläsbart → vi vet inte om varan finns
+ *  - not_checked: ingen uppslagning gjordes (t.ex. ingen ICA-flik öppen)
+ */
+export type LookupStatus =
+  | "found"
+  | "no_match"
+  | "blocked"
+  | "error"
+  | "not_checked";
+
+/** Statuskoder som vi tolkar som att ICA spärrar/utmanar oss. */
+export const BLOCKED_STATUSES: readonly number[] = [202, 403, 429];
+
+/** Status 0 används när inget giltigt HTTP-svar fanns (nätverksfel, oläsbar body). */
+export const NO_RESPONSE_STATUS = 0;
+
+/** Fönstret för den misstänkta gränsen: 5 minuter. */
+export const RATE_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * Misstänkt gräns per fönster. OBEKRÄFTAD siffra – används bara för att varna i
+ * popupen, aldrig som en garanti. Justera när den faktiska gränsen är känd.
+ */
+export const SUSPECTED_LIMIT_PER_WINDOW = 80;
+
+/** Rå anropspost från (injicerade) skript – ingen klassificering gjord ännu. */
+export interface RawCall {
+  kind: CallKind;
+  /** HTTP-status, eller 0 om inget giltigt svar */
+  status: number;
+  /** Tidsstämpel (ms) när anropet startade */
+  at: number;
+  /** Bara för sökningar: hittades varan i svaret? */
+  matched?: boolean;
+}
+
+/** Klassificerad anropspost. */
+export interface CallRecord extends RawCall {
+  outcome: CallOutcome;
+}
+
+export function isBlockedStatus(status: number): boolean {
+  return BLOCKED_STATUSES.includes(status);
+}
+
+/** Klassificerar en HTTP-statuskod. */
+export function classifyStatus(status: number): CallOutcome {
+  if (isBlockedStatus(status)) return "blocked";
+  if (status === 401) return "auth";
+  if (status === 404) return "not_found";
+  if (status >= 200 && status < 300) return "ok";
+  return "error";
+}
+
+/** Översätter ett sökanrop till utfallet för varan (spärrad ≠ saknas). */
+export function lookupStatusFor(call: RawCall): LookupStatus {
+  switch (classifyStatus(call.status)) {
+    case "ok":
+      return call.matched ? "found" : "no_match";
+    case "blocked":
+      return "blocked";
+    default:
+      return "error";
+  }
+}
+
+/** True när en vara inte kunde kontrolleras (vi vet alltså inte om den saknas). */
+export function isUnverified(lookup: LookupStatus | undefined): boolean {
+  return lookup === "blocked" || lookup === "error" || lookup === "not_checked";
+}
+
+// ─── Recorder ────────────────────────────────────────────────────────────────
+
+/** Samlar anrop under en operation (en jämförelse eller en korgkontroll). */
+export interface CallRecorder {
+  record(call: RawCall): void;
+  recordAll(calls: readonly RawCall[]): void;
+  /** Kopia av alla klassificerade poster, i inspelningsordning. */
+  records(): CallRecord[];
+}
+
+export function createCallRecorder(): CallRecorder {
+  const log: CallRecord[] = [];
+  const record = (call: RawCall): void => {
+    log.push({ ...call, outcome: classifyStatus(call.status) });
+  };
+  return {
+    record,
+    recordAll: (calls) => calls.forEach(record),
+    records: () => [...log],
+  };
+}
+
+// ─── Fönster-räkning (för 80/5 min-hypotesen) ────────────────────────────────
+
+/** Antal anrop som startade inom de senaste `windowMs` räknat från `now`. */
+export function countInWindow(
+  records: readonly Pick<RawCall, "at">[],
+  now: number,
+  windowMs: number = RATE_WINDOW_MS
+): number {
+  return records.filter((r) => r.at > now - windowMs && r.at <= now).length;
+}
+
+/** Högsta antal anrop i något glidande fönster på `windowMs`. */
+export function peakInWindow(
+  records: readonly Pick<RawCall, "at">[],
+  windowMs: number = RATE_WINDOW_MS
+): number {
+  const times = records.map((r) => r.at).sort((a, b) => a - b);
+  let peak = 0;
+  let start = 0;
+  for (let end = 0; end < times.length; end++) {
+    while (times[end] - times[start] >= windowMs) start++;
+    peak = Math.max(peak, end - start + 1);
+  }
+  return peak;
+}
+
+/**
+ * Slår ihop nya poster med den persisterade loggen (chrome.storage.session) och
+ * beskär gamla poster. Service workern kan dödas mitt i en körning, så loggen
+ * måste ligga i storage – inte i minnet – för att kunna räkna anrop per 5 min.
+ */
+export function mergeCallLog(
+  previous: readonly CallRecord[],
+  added: readonly CallRecord[],
+  now: number,
+  maxAgeMs: number = 60 * 60 * 1000,
+  maxRecords: number = 2000
+): CallRecord[] {
+  const merged = [...previous, ...added].filter((r) => r.at > now - maxAgeMs);
+  merged.sort((a, b) => a.at - b.at);
+  return merged.length > maxRecords ? merged.slice(merged.length - maxRecords) : merged;
+}
+
+// ─── Rapport ─────────────────────────────────────────────────────────────────
+
+/** Sammanfattning som popupen visar efter en jämförelse. */
+export interface CallReport {
+  /** Totalt antal anrop i den här operationen */
+  total: number;
+  byKind: Partial<Record<CallKind, number>>;
+  /** Antal per statuskod ("200", "429", "0" = inget giltigt svar) */
+  byStatus: Record<string, number>;
+  byOutcome: Record<CallOutcome, number>;
+  /** Anrop klassade som spärr (429/403/202) */
+  blocked: number;
+  /** Sökningar som svarade 200 utan träff – varan saknas på riktigt */
+  noMatch: number;
+  /** Butiker där båda sortimentsanropen misslyckades (visas annars som "allt saknas") */
+  failedCatalogueStores: number;
+  /** Högsta antal anrop i något 5-minutersfönster under den här körningen */
+  peakIn5Min: number;
+  /** Alla anrop de senaste 5 min, inkl. andra operationer (t.ex. korgkontroll) */
+  callsLast5Min: number;
+  startedAt: number;
+  finishedAt: number;
+}
+
+export interface ReportOptions {
+  failedCatalogueStores?: number;
+  /** Antal anrop senaste 5 min enligt den persisterade loggen */
+  callsLast5Min?: number;
+  now?: number;
+}
+
+export function buildCallReport(
+  records: readonly CallRecord[],
+  options: ReportOptions = {}
+): CallReport {
+  const now = options.now ?? Date.now();
+  const byKind: Partial<Record<CallKind, number>> = {};
+  const byStatus: Record<string, number> = {};
+  const byOutcome: Record<CallOutcome, number> = {
+    ok: 0,
+    blocked: 0,
+    auth: 0,
+    not_found: 0,
+    error: 0,
+  };
+  let noMatch = 0;
+
+  for (const r of records) {
+    byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
+    byStatus[String(r.status)] = (byStatus[String(r.status)] ?? 0) + 1;
+    byOutcome[r.outcome] += 1;
+    if (r.kind === "search" && r.outcome === "ok" && !r.matched) noMatch += 1;
+  }
+
+  const times = records.map((r) => r.at).filter((t) => t > 0);
+  return {
+    total: records.length,
+    byKind,
+    byStatus,
+    byOutcome,
+    blocked: byOutcome.blocked,
+    noMatch,
+    failedCatalogueStores: options.failedCatalogueStores ?? 0,
+    peakIn5Min: peakInWindow(records),
+    callsLast5Min: options.callsLast5Min ?? countInWindow(records, now),
+    startedAt: times.length ? Math.min(...times) : now,
+    finishedAt: now,
+  };
+}

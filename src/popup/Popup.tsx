@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import StoreComparison from "./StoreComparison";
+import CallReportPanel from "./CallReportPanel";
+import type { CallReport } from "../api/callLog";
 import type {
   ComparisonResult,
   RebuildSessionState,
@@ -25,6 +27,8 @@ export default function Popup() {
   );
   const [comparisonProgress, setComparisonProgress] =
     useState<ComparisonProgressState | null>(null);
+  // Anropslogg från senaste körningen (sparas av service workern)
+  const [callReport, setCallReport] = useState<CallReport | null>(null);
 
   // Load persisted state on mount
   useEffect(() => {
@@ -56,8 +60,9 @@ export default function Popup() {
     });
 
     chrome.storage.session.get(
-      ["rebuildState", "comparisonCache", "comparisonProgress"],
+      ["rebuildState", "comparisonCache", "comparisonProgress", "callReport"],
       (session) => {
+        if (session.callReport) setCallReport(session.callReport as CallReport);
         if (session.rebuildState) {
           setRebuildState(session.rebuildState as RebuildSessionState);
         }
@@ -119,6 +124,9 @@ export default function Popup() {
           setView("result");
           setCartStale(false);
         }
+      }
+      if (changes.callReport) {
+        setCallReport((changes.callReport.newValue as CallReport) ?? null);
       }
       if (changes.comparisonProgress) {
         const progress =
@@ -247,6 +255,7 @@ export default function Popup() {
             <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-sm text-red-700">
               {error}
             </div>
+            <CallReportPanel report={callReport} />
             <button
               onClick={() => setView("idle")}
               className="w-full border border-gray-300 text-gray-700 font-medium py-2 rounded-lg hover:bg-gray-50"
@@ -266,6 +275,8 @@ export default function Popup() {
             liveStoreId={storeId}
           />
         )}
+
+        {view === "result" && <CallReportPanel report={callReport} />}
 
         {!storeId && view === "idle" && (
           <p className="text-xs text-gray-400 text-center">
@@ -473,6 +484,13 @@ function ZipSection({
 }
 
 function humanizeError(code: string): string {
+  // Spärr (429/403/202) – inte samma sak som utloggning. 403 är tvetydigt.
+  const blocked = code?.match(/BLOCKED_HTTP_(\d{3})/);
+  if (blocked) {
+    return blocked[1] === "403"
+      ? "ICA avvisade anropet (HTTP 403) – antingen spärr eller så är du utloggad. Kontrollera inloggningen på handlaprivatkund.ica.se och vänta några minuter."
+      : `ICA har spärrat anropen (HTTP ${blocked[1]}). Vänta några minuter och försök igen.`;
+  }
   if (code?.includes("NOT_LOGGED_IN"))
     return "Du är inte inloggad på ICA. Logga in på handlaprivatkund.ica.se och försök igen.";
   if (code?.includes("EMPTY_CART"))

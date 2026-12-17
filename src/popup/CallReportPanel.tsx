@@ -1,0 +1,97 @@
+import React from "react";
+import {
+  SUSPECTED_LIMIT_PER_WINDOW,
+  type CallKind,
+  type CallReport,
+} from "../api/callLog";
+
+/** Svenska namn för anropstyperna i detaljlistan. */
+const KIND_LABELS: Record<CallKind, string> = {
+  stores: "Butikslista",
+  cart: "Varukorg",
+  catalogue: "Sortiment",
+  search: "Varusökning",
+  entity_lookup: "ID-uppslag",
+};
+
+interface CallReportPanelProps {
+  /** Rapport från senaste körningen, eller null om ingen finns än */
+  report: CallReport | null;
+}
+
+/**
+ * Visar hur många anrop körningen gjorde och vilka statuskoder som kom tillbaka.
+ * Skiljer tydligt på "spärrad" (429/403/202) och "varan saknas" (200 utan träff).
+ */
+export default function CallReportPanel({ report }: CallReportPanelProps) {
+  if (!report || report.total === 0) return null;
+
+  const overSuspectedLimit = report.callsLast5Min >= SUSPECTED_LIMIT_PER_WINDOW;
+  const statusLine = Object.entries(report.byStatus)
+    .sort(([a], [b]) => Number(a) - Number(b))
+    // Status 0 = inget giltigt svar (nätverksfel eller oläsbart svar)
+    .map(([status, n]) => `${status === "0" ? "inget svar" : status} ×${n}`)
+    .join(", ");
+
+  return (
+    <div className="space-y-2">
+      {report.blocked > 0 && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 leading-snug space-y-0.5">
+          <p className="font-semibold">
+            ICA verkar ha spärrat {report.blocked} av {report.total} anrop.
+          </p>
+          <p>
+            Varor som inte kunde kontrolleras visas som &quot;Spärrad&quot; – inte som
+            &quot;saknas&quot;. Priserna kan vara ofullständiga. Vänta några minuter innan du
+            kör om. (403 kan också betyda att du blivit utloggad.)
+          </p>
+        </div>
+      )}
+
+      {report.failedCatalogueStores > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+          {report.failedCatalogueStores} butik
+          {report.failedCatalogueStores !== 1 ? "er" : ""} gav inget sortiment alls
+          (anropen misslyckades) och kan därför se ut att sakna många varor.
+        </div>
+      )}
+
+      <details className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-600">
+        <summary className="cursor-pointer font-medium text-gray-700">
+          Anropslogg: {report.total} anrop
+          {report.blocked > 0 ? ` (${report.blocked} spärrade)` : ""}
+        </summary>
+        <dl className="mt-2 space-y-1 tabular-nums">
+          <Row label="Senaste 5 min (alla anrop)" value={String(report.callsLast5Min)} />
+          <Row label="Toppvärde i 5 min (denna körning)" value={String(report.peakIn5Min)} />
+          {(Object.keys(KIND_LABELS) as CallKind[])
+            .filter((k) => (report.byKind[k] ?? 0) > 0)
+            .map((k) => (
+              <Row key={k} label={KIND_LABELS[k]} value={String(report.byKind[k])} />
+            ))}
+          <Row label="Statuskoder" value={statusLine} />
+          <Row
+            label="Saknas på riktigt (200 utan träff)"
+            value={String(report.noMatch)}
+          />
+          <Row label="Spärrade (429/403/202)" value={String(report.blocked)} />
+        </dl>
+        {overSuspectedLimit && (
+          <p className="mt-2 text-amber-700">
+            {report.callsLast5Min} anrop på 5 minuter ligger över den misstänkta gränsen på
+            ca {SUSPECTED_LIMIT_PER_WINDOW} (obekräftad).
+          </p>
+        )}
+      </details>
+    </div>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex justify-between gap-3">
+      <dt>{label}</dt>
+      <dd className="text-right font-medium text-gray-800">{value}</dd>
+    </div>
+  );
+}
