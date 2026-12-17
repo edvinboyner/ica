@@ -17,6 +17,7 @@ export type CallKind =
   | "cart" // aktiv varukorg
   | "catalogue" // produktlista per butik (v5 product-pages)
   | "search" // v6 sök per (butik, vara)
+  | "decorate" // PUT v6/products: pris + kampanjer för många varor i en butik
   | "entity_lookup"; // fallback-sökning för varor utan retailerProductId
 
 /** Utfall på HTTP-nivå. */
@@ -252,7 +253,14 @@ export interface CallReport {
   /** Om budgeten pausade körningen: tidpunkt (epoch ms) då anrop får prövas igen */
   pausedUntil: number | null;
   /** Hur mycket som kom från sparade priser i stället för nya anrop (saknas i äldre rapporter) */
-  cache?: { catalogueHits: number; searchHits: number; oldestAt: number | null };
+  cache?: CacheReport;
+  /**
+   * Varor där korgens pris i hemmabutiken är LÄGRE än det prisuppslaget visar (t.ex. ett
+   * Stammis-pris som uppslaget inte innehåller). Jämförelsen kan då överskatta dem.
+   */
+  priceGapItems?: number;
+  /** ICA:s sida avvisade anropen med CSRF-fel (token förlegad) – ladda om ICA-fliken */
+  csrfFailed?: boolean;
   /** Högsta antal anrop i något 5-minutersfönster under den här körningen */
   peakIn5Min: number;
   /** Alla anrop de senaste 5 min, inkl. andra operationer (t.ex. korgkontroll) */
@@ -263,13 +271,24 @@ export interface CallReport {
   finishedAt: number;
 }
 
+/** Hur mycket av körningen som kom från cachen. */
+export interface CacheReport {
+  catalogueHits: number;
+  searchHits: number;
+  /** Prisuppslag (vara i butik) från cachen – saknas i äldre rapporter */
+  decoratedHits?: number;
+  oldestAt: number | null;
+}
+
 export interface ReportOptions {
+  priceGapItems?: number;
+  csrfFailed?: boolean;
   failedCatalogueStores?: number;
   storesCompared?: number;
   storesAvailable?: number;
   searchSkipped?: boolean;
   pausedUntil?: number | null;
-  cache?: { catalogueHits: number; searchHits: number; oldestAt: number | null };
+  cache?: CacheReport;
   /**
    * Antal VAROR (inte anrop) där sökningen svarade utan träff. Behövs eftersom flera
    * varor kan dela ett sökanrop; om det saknas räknas anrop utan träff.
@@ -319,6 +338,8 @@ export function buildCallReport(
     searchSkipped: options.searchSkipped ?? false,
     pausedUntil: options.pausedUntil ?? null,
     ...(options.cache ? { cache: options.cache } : {}),
+    ...(options.priceGapItems !== undefined ? { priceGapItems: options.priceGapItems } : {}),
+    ...(options.csrfFailed ? { csrfFailed: true } : {}),
     peakIn5Min: peakInWindow(records),
     callsLast5Min: options.callsLast5Min ?? countInWindow(records, now),
     firstBlock: findFirstBlock(records, options.windowLog ?? records),

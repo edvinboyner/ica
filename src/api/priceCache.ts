@@ -8,6 +8,10 @@
  *                  livslängd 6 h. Antalet ingår eftersom flerköpserbjudanden
  *                  ("2 för 70 kr") ger olika pris beroende på hur många som köps.
  *
+ *   • prisuppslag (decorate) – en post per butik (`decCache:<butik>`), nyckel
+ *                  `<productId>:<antal>`, livslängd 6 h. Ger hyllpris, aktuellt pris och
+ *                  kampanjer för en vara i en butik; ersätter sortiment + sökning.
+ *
  * Bara KOMPLETTA och TRYGGA svar sparas: ett sortiment där något anrop misslyckades,
  * eller ett sökresultat som blev spärrat/fel, sparas aldrig – annars skulle ett fel
  * leva kvar i timmar.
@@ -17,13 +21,18 @@
 import type { LookupStatus } from "./callLog";
 import type { Product } from "./types";
 import type { StoreCatalogue } from "./icaClient";
+import type { DecoratedPrice } from "../utils/decorate";
 
 /** Livslängd för ett sparat sortiment. */
 export const CATALOGUE_TTL_MS = 12 * 60 * 60 * 1000;
 /** Livslängd för sparade sökresultat (kampanjer byter oftare än ordinarie priser). */
 export const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
 
+/** Livslängd för sparade prisuppslag (decorate). Kampanjer byter oftare än hyllpriser. */
+export const DECORATED_TTL_MS = 6 * 60 * 60 * 1000;
+
 const CAT_PREFIX = "catCache:";
+const DEC_PREFIX = "decCache:";
 const SRCH_PREFIX = "srchCache:";
 
 /** Minimal lagring (chrome.storage.local uppfyller detta). */
@@ -62,6 +71,17 @@ interface SearchEntry extends CachedSearch {
 }
 
 type SearchMap = Record<string, SearchEntry>;
+
+interface DecoratedEntry extends DecoratedPrice {
+  at: number;
+}
+
+type DecoratedMap = Record<string, DecoratedEntry>;
+
+/** Nyckel för ett prisuppslag inom en butik (antalet påverkar flerköpserbjudanden). */
+export function decoratedKey(productId: string, quantity: number): string {
+  return `${productId}:${quantity}`;
+}
 
 export function compactProduct(p: Product): CompactProduct {
   return {
@@ -107,12 +127,15 @@ export interface PriceCacheOptions {
   now?: () => number;
   catalogueTtlMs?: number;
   searchTtlMs?: number;
+  decoratedTtlMs?: number;
 }
 
 /** Hur mycket av en körning som kom från cachen (visas i rapporten). */
 export interface CacheUsage {
   catalogueHits: number;
   searchHits: number;
+  /** Antal prisuppslag (vara i butik) som kom från cachen */
+  decoratedHits: number;
   /** Tidpunkt för den äldsta cachade uppgiften som användes, annars null */
   oldestAt: number | null;
 }
@@ -128,6 +151,14 @@ export interface PriceCache {
     storeId: string,
     entries: ReadonlyArray<{ retailerProductId: string; quantity: number; result: CachedSearch }>
   ): Promise<void>;
+  getDecorated(
+    storeId: string,
+    wanted: ReadonlyArray<{ productId: string; quantity: number }>
+  ): Promise<Map<string, DecoratedPrice>>;
+  putDecorated(
+    storeId: string,
+    entries: ReadonlyArray<{ productId: string; quantity: number; result: DecoratedPrice }>
+  ): Promise<void>;
   /** Tar bort utgångna poster så att lagringen inte växer i det oändliga. */
   prune(): Promise<number>;
   usage(): CacheUsage;
@@ -139,8 +170,9 @@ export function createPriceCache(options: PriceCacheOptions): PriceCache {
   const now = options.now ?? Date.now;
   const catTtl = options.catalogueTtlMs ?? CATALOGUE_TTL_MS;
   const srchTtl = options.searchTtlMs ?? SEARCH_TTL_MS;
+  const decTtl = options.decoratedTtlMs ?? DECORATED_TTL_MS;
 
-  let usage: CacheUsage = { catalogueHits: 0, searchHits: 0, oldestAt: null };
+  let usage: CacheUsage = { catalogueHits: 0, searchHits: 0, decoratedHits: 0, oldestAt: null };
   const noteUse = (at: number): void => {
     usage.oldestAt = usage.oldestAt === null ? at : Math.min(usage.oldestAt, at);
   };
@@ -209,6 +241,36 @@ export function createPriceCache(options: PriceCacheOptions): PriceCache {
       });
     },
 
+    async getDecorated(storeId, wanted) {
+      const key = DEC_PREFIX + storeId;
+      const map = ((await storage.get(key))[key] ?? {}) as DecoratedMap;
+      const out = new Map<string, DecoratedPrice>();
+      for (const w of wanted) {
+        const k = decoratedKey(w.productId, w.quantity);
+        const e = map[k];
+        if (!e || !fresh(e.at, decTtl)) continue;
+        usage.decoratedHits += 1;
+        noteUse(e.at);
+        const { at: _at, ...result } = e;
+        out.set(k, result);
+      }
+      return out;
+    },
+
+    putDecorated(storeId, entries) {
+      const cacheable = entries.filter((e) => isCacheableLookup(e.result.lookup));
+      if (cacheable.length === 0) return Promise.resolve();
+      return serialized(async () => {
+        const key = DEC_PREFIX + storeId;
+        const map = ((await storage.get(key))[key] ?? {}) as DecoratedMap;
+        const t = now();
+        for (const e of cacheable) {
+          map[decoratedKey(e.productId, e.quantity)] = { ...e.result, at: t };
+        }
+        await storage.set({ [key]: map });
+      });
+    },
+
     async prune() {
       const all = await storage.get(null);
       const dead: string[] = [];
@@ -222,6 +284,11 @@ export function createPriceCache(options: PriceCacheOptions): PriceCache {
           const keep = Object.entries(map).filter(([, e]) => fresh(e.at, srchTtl));
           if (keep.length === 0) dead.push(key);
           else if (keep.length !== Object.keys(map).length) rewrite[key] = Object.fromEntries(keep);
+        } else if (key.startsWith(DEC_PREFIX)) {
+          const map = (value ?? {}) as DecoratedMap;
+          const keep = Object.entries(map).filter(([, e]) => fresh(e.at, decTtl));
+          if (keep.length === 0) dead.push(key);
+          else if (keep.length !== Object.keys(map).length) rewrite[key] = Object.fromEntries(keep);
         }
       }
       if (dead.length) await storage.remove(dead);
@@ -231,7 +298,7 @@ export function createPriceCache(options: PriceCacheOptions): PriceCache {
 
     usage: () => ({ ...usage }),
     resetUsage() {
-      usage = { catalogueHits: 0, searchHits: 0, oldestAt: null };
+      usage = { catalogueHits: 0, searchHits: 0, decoratedHits: 0, oldestAt: null };
     },
   };
 }

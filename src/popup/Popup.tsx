@@ -553,6 +553,10 @@ function humanizeError(code: string): string {
       ? "ICA avvisade anropet (HTTP 403) – antingen spärr eller så är du utloggad. Kontrollera inloggningen på handlaprivatkund.ica.se och vänta några minuter."
       : `ICA har spärrat anropen (HTTP ${blocked[1]}). Vänta några minuter och försök igen.`;
   }
+  if (code?.includes("NO_ICA_TAB"))
+    return "Öppna handlaprivatkund.ica.se i en flik (logga in) och försök igen – priserna hämtas via den sidan.";
+  if (code?.includes("ICA_TOKEN_STALE"))
+    return "ICA:s säkerhetstoken gäller inte längre (det är inte en spärr). Ladda om ICA-fliken och försök igen.";
   if (code?.includes("NOT_LOGGED_IN"))
     return "Du är inte inloggad på ICA. Logga in på handlaprivatkund.ica.se och försök igen.";
   if (code?.includes("EMPTY_CART"))

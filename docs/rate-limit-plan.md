@@ -305,3 +305,39 @@ Källa: användaren klistrade in ICA-sidans egen `PUT /stores/{id}/api/webproduc
   varor butiken inte säljer, max antal id per anrop (24 fungerade), `requiredProductQuantity` som saknas.
 - (Tidigare öppen fråga, nu löst:) kampanjer kom bara för hemmabutiken i test 2 – förklaringen var
   att 1004501 saknade just de kampanjerna.
+
+## Byggt: jämförelsen bygger på decorate (2026-12-17)
+
+**Anropsformel nu:** butikslista 1 + korg 1 + ett decorate-anrop per butik (S) = **2 + S**
+(≈66 för 64 butiker). Korgen har högst 24 id per anrop; större korgar delas (`DECORATE_MAX_IDS`).
+Tidigare: min 4 + 2·S, max 4 + 2·S + N + S·N. Hemmabutikens sortiment hämtas inte längre
+(namn och `retailerProductId` kommer från decorate-svaret) och inte heller fallback-sökningarna
+för varor utan id.
+
+- `src/utils/decorate.ts` – ren logik: gruppering, tolkning av `promotions[].description`
+  (`N för X kr`, `X kr/st`, `Max N erbj/hushåll`; `requiredProductQuantity` som saknas ersätts av N
+  ur texten), `toStoreProduct` så att `buildStorePrice` används oförändrad.
+- `src/background/mainWorld.ts` – `decorateInMainWorld`: PUT med sidans CSRF-huvuden
+  (token läses ur sidans tillstånd och loggas aldrig), jämnt tempo, stopp vid första spärren.
+  **403 + `ecom-csrf-failure: true` är ett CSRF-fel, inte en spärr:** loggas som fel, rapporteras
+  inte som 403 till budgeten (ingen paus) och ger meddelandet "Ladda om ICA-fliken".
+- `src/api/priceCache.ts` – `decCache:<butik>`, nyckel `<productId>:<antal>`, 6 h. Spärrade svar
+  och fel sparas aldrig. En omkörning med oförändrad korg kostar 2 anrop.
+- Anropstyp `decorate` i loggen/rapporten; ny rapportrad om korgpriser som uppslaget inte visar.
+- Utan öppen ICA-flik: `NO_ICA_TAB` (token och session finns bara i sidan).
+
+**Kvarstående risker (verifiera i en riktig körning):**
+1. **Stammis-/medlemspriser:** om decorate inte innehåller dem ser jämförelsen dem som hyllpris.
+   Rapporten visar "N varor har ett lägre pris i din korg än prisuppslaget" (`priceGapItems`)
+   när det händer i hemmabutiken. `iframeLookupInMainWorld` (v6-sökning) finns kvar i koden
+   som möjlig reserv för just de varorna men används inte av jämförelsen i dag.
+2. Max antal id per anrop är bara känt upp till 24.
+3. Vad ICA gör vid ~66 anrop på kort tid är fortfarande okänt; budgeten (60–100/5 min) och
+   kretsbrytaren gäller som förut.
+4. Pris-per-enhet vid antal > N i "N för X kr" följer den tidigare förenklingen (alla enheter
+   får X/N, begränsat av `Max N erbj/hushåll`).
+
+Tester (mockade svar, inga ICA-anrop): `decorate.test.ts`, `decorateInMainWorld` i
+`mainWorld.test.ts`, prisuppslagscache i `priceCache.test.ts`, och hela körningen i
+`serviceWorker.integration.test.ts` (40 butiker = 42 anrop, kampanj i annan butik, spärr,
+CSRF-fel, saknad vara, ingen ICA-flik).

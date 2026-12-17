@@ -11,6 +11,7 @@ const KIND_LABELS: Record<CallKind, string> = {
   cart: "Varukorg",
   catalogue: "Sortiment",
   search: "Varusökning",
+  decorate: "Priser per butik",
   entity_lookup: "ID-uppslag",
 };
 
@@ -52,20 +53,38 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
         </div>
       )}
 
-      {report.cache && (report.cache.catalogueHits > 0 || report.cache.searchHits > 0) && (
+      {report.cache &&
+        (report.cache.catalogueHits > 0 ||
+          report.cache.searchHits > 0 ||
+          (report.cache.decoratedHits ?? 0) > 0) && (
         <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-700 leading-snug">
-          Sparade priser användes för {report.cache.catalogueHits} butiker och{" "}
-          {report.cache.searchHits} varor (inga nya anrop för dem)
+          Sparade priser användes för{" "}
+          {(report.cache.decoratedHits ?? 0) + report.cache.searchHits} varor i butiker
+          (inga nya anrop för dem)
           {report.cache.oldestAt ? `, äldst från kl ${formatCacheClock(report.cache.oldestAt)}` : ""}.
-          Sparade priser gäller i högst 12 timmar.
+          Sparade priser gäller i högst 6 timmar.
         </div>
       )}
 
       {report.searchSkipped && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
-          Ingen ICA-flik var öppen, så varusökningen hoppades över. Varor som inte finns i
-          butikens sortiment visas som &quot;Ej kontrollerad&quot;. Öppna
-          handlaprivatkund.ica.se och kör om.
+          Ingen ICA-flik var öppen, så priserna i de andra butikerna kunde inte hämtas. Varorna
+          visas som &quot;Ej kontrollerad&quot;. Öppna handlaprivatkund.ica.se och kör om.
+        </div>
+      )}
+
+      {report.csrfFailed && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+          ICA avvisade anropen eftersom sidans säkerhetstoken inte längre gäller (det är inte en
+          spärr). Ladda om ICA-fliken och kör om.
+        </div>
+      )}
+
+      {(report.priceGapItems ?? 0) > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+          {report.priceGapItems} vara{report.priceGapItems !== 1 ? "r" : ""} har ett lägre pris i
+          din korg än prisuppslaget visar (t.ex. ett Stammis-pris). Dessa kan vara överskattade
+          i jämförelsen.
         </div>
       )}
 
@@ -100,8 +119,8 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
       {report.failedCatalogueStores > 0 && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
           {report.failedCatalogueStores} butik
-          {report.failedCatalogueStores !== 1 ? "er" : ""} gav inget sortiment alls
-          (anropen misslyckades) och kan därför se ut att sakna många varor.
+          {report.failedCatalogueStores !== 1 ? "er" : ""} gav inga priser alls
+          (anropen misslyckades) och utelämnas ur jämförelsen.
         </div>
       )}
 

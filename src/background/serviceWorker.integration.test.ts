@@ -91,7 +91,7 @@ const makeStores = (n: number) => ({
   ],
 });
 
-/** Korg med fyra varor; de två första har antal 2 (→ sökning krävs). */
+/** Korg med fyra varor; de två första har antal 2 (så att flerköpserbjudanden kan gälla). */
 const CART = {
   items: [
     { productId: "p-1", quantity: 2, price: { amount: "20.00" }, finalPrice: { amount: "20.00" } },
@@ -101,45 +101,65 @@ const CART = {
   ],
 };
 const NAMES: Record<string, string> = { "1": "Mjölk Arla", "2": "Smör Bregott", "3": "Kaffe Gevalia", "4": "Bröd Pågen" };
-/** Katalogpriser lika med korgpriserna, så att bara varor med antal > 1 kräver sökning. */
-const CART_PRICE: Record<string, string> = { "1": "20.00", "2": "30.00", "3": "10.00", "4": "15.00" };
-/** Sortiment med de givna varorna (standard: alla fyra). */
-const catalogue = (ids: number[] = [1, 2, 3, 4]) => ({
-  productGroups: [
-    {
-      products: ids.map((i) => ({
-        product: { productId: `p-${i}`, retailerProductId: `R${i}`, name: NAMES[i], price: { amount: CART_PRICE[i] } },
-      })),
-    },
-  ],
-});
-const SEARCH = {
-  productGroups: [
-    {
-      decoratedProducts: [1, 2, 3, 4].map((i) => ({
-        retailerProductId: `R${i}`,
-        available: true,
-        price: { amount: String(10 + i) },
-      })),
-    },
-  ],
+const SHELF: Record<string, number> = { "1": 20, "2": 30, "3": 10, "4": 15 };
+
+/** Butikens position: hemmabutiken 0, "st0" 1, "st1" 2 … (ger olika priser per butik). */
+const storeIndex = (storeId: string): number => (storeId === "home" ? 0 : Number(storeId.slice(2)) + 1);
+
+type DecorateOpts = {
+  /** Varor (nummer) som butiken inte säljer – de saknas i svaret */
+  omit?: number[];
+  /** Kampanjer per vara (nummer) */
+  promos?: Record<number, Array<{ description: string; requiredProductQuantity?: number }>>;
 };
+
+/** Ett decorate-svar för de efterfrågade id:na, i samma form som ICA:s (observerade) svar. */
+function decorateBody(url: string, init: { body: string }, opts: DecorateOpts = {}) {
+  const storeId = url.match(/\/stores\/([^/]+)\//)![1];
+  const ids: string[] = JSON.parse(init.body);
+  return {
+    products: ids
+      .map((id) => Number(id.slice(2)))
+      .filter((n) => !opts.omit?.includes(n))
+      .map((n) => ({
+        productId: `p-${n}`,
+        retailerProductId: `R${n}`,
+        name: NAMES[n],
+        price: { amount: (SHELF[n] + (storeIndex(storeId) % 3)).toFixed(2) },
+        available: true,
+        promotions: (opts.promos?.[n] ?? []).map((p, i) => ({ promoId: `x${i}`, type: "OFFER", ...p })),
+      })),
+    missedPromotions: [],
+    restrictedGroups: {},
+  };
+}
 
 let env: ReturnType<typeof makeChrome>;
 let fetchMock: ReturnType<typeof vi.fn>;
 /** Räkna anrop per typ via URL. */
 const callsTo = (part: string) => fetchMock.mock.calls.filter((c) => String(c[0]).includes(part)).length;
+const DECORATE = "/api/webproductpagews/v6/products";
+const isDecorate = (url: string) => url.includes(DECORATE);
 
-/** Standardrouter: allt lyckas. `override` får först välja svar. */
-function route(stores: number, override?: (url: string) => ReturnType<typeof res> | undefined) {
-  fetchMock.mockImplementation(async (input: unknown) => {
+/**
+ * Standardrouter: allt lyckas. `override` får först välja svar (får ett andra argument
+ * med fetch-anropets init, t.ex. kroppen). `decorate` styr innehållet i decorate-svaren.
+ */
+function route(
+  stores: number,
+  override?: (url: string, init: { body: string }) => ReturnType<typeof res> | undefined,
+  decorate?: (storeId: string) => DecorateOpts
+) {
+  fetchMock.mockImplementation(async (input: unknown, init: { body: string }) => {
     const url = String(input);
-    const o = override?.(url);
+    const o = override?.(url, init);
     if (o) return o;
     if (url.includes("/store/v1")) return res(200, makeStores(stores));
     if (url.includes("/carts/active")) return res(200, CART);
-    if (url.includes("v5/product-pages")) return res(200, catalogue());
-    if (url.includes("v6/product-pages/search")) return res(200, SEARCH);
+    if (isDecorate(url)) {
+      const storeId = url.match(/\/stores\/([^/]+)\//)![1];
+      return res(200, decorateBody(url, init, decorate?.(storeId)));
+    }
     return res(404);
   });
 }
@@ -150,7 +170,9 @@ beforeEach(async () => {
   fetchMock = vi.fn();
   vi.stubGlobal("chrome", env.chromeStub);
   vi.stubGlobal("fetch", fetchMock);
-  vi.stubGlobal("window", { __INITIAL_STATE__: {} });
+  vi.stubGlobal("window", {
+    __INITIAL_STATE__: { session: { csrf: { token: "TEST-TOKEN" }, metadata: { assetVersion: "v1" } } },
+  });
   env.local.storeId = "home"; // sätts i verkligheten av content-scriptet
   await import("./service-worker");
 });
@@ -168,7 +190,7 @@ const report = async () => {
 };
 
 describe("jämförelse med många butiker", () => {
-  it("jämför alla butiker – och en omkörning kräver bara butikslista och korg", async () => {
+  it("jämför alla butiker med ETT anrop per butik – och en omkörning kräver bara butikslista och korg", async () => {
     route(40);
     const first = await compare();
     expect(first.type).toBe("COMPARISON_RESULT");
@@ -176,48 +198,93 @@ describe("jämförelse med många butiker", () => {
 
     const r1 = await report();
     expect(r1).toMatchObject({ storesCompared: 40, storesAvailable: 40, blocked: 0 });
-    // butikslista 1 + korg 1 + sortiment 40×2 (hemmabutiken återanvänds) + sökningar 40×2
+    // butikslista 1 + korg 1 + prisuppslag 40 (ett per butik, hemmabutiken inkluderad)
     expect(callsTo("/store/v1")).toBe(1);
     expect(callsTo("/carts/active")).toBe(1);
-    expect(callsTo("v5/product-pages")).toBe(80);
-    expect(callsTo("v6/product-pages/search")).toBe(80);
-    expect(r1.total).toBe(162);
-    expect(r1.cache?.catalogueHits ?? 0).toBe(0);
+    expect(callsTo(DECORATE)).toBe(40);
+    expect(callsTo("v5/product-pages")).toBe(0); // inga sortimentsanrop längre
+    expect(callsTo("v6/product-pages/search")).toBe(0); // inga per-vara-sökningar längre
+    expect(r1.total).toBe(42);
+    expect(r1.byKind).toMatchObject({ stores: 1, cart: 1, decorate: 40 });
 
-    // Samma korg igen: sortiment och sökresultat kommer från cachen.
+    // Samma korg igen: prisuppslagen kommer från cachen.
     fetchMock.mockClear();
     delete env.session.callReport; // report() väntar annars inte på den nya rapporten
     const second = await compare();
     expect(second.type).toBe("COMPARISON_RESULT");
     expect(second.data.stores).toHaveLength(40);
-    expect(callsTo("v5/product-pages")).toBe(0);
-    expect(callsTo("v6/product-pages/search")).toBe(0);
+    expect(callsTo(DECORATE)).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(2); // butikslista + korg
     const r2 = await report();
-    expect(r2.cache).toMatchObject({ catalogueHits: 40, searchHits: 80 });
+    expect(r2.cache).toMatchObject({ decoratedHits: 40 * 4 });
     // Priserna är desamma som i den första körningen.
     expect(second.data.stores.map((x: any) => x.totalPrice)).toEqual(
       first.data.stores.map((x: any) => x.totalPrice)
     );
   });
 
-  it("sparar inte sortiment eller sökresultat som spärrades", async () => {
-    // Alla v6-sökningar spärras (429); sortimenten går bra.
-    route(4, (u) => (u.includes("v6/product-pages/search") ? res(429, {}, { "retry-after": "120" }) : undefined));
+  it("skickar korgens alla productId i varje anrop, med CSRF-huvuden och PUT", async () => {
+    route(3);
     await compare();
-    const keys = Object.keys(env.local);
-    expect(keys.some((k) => k.startsWith("catCache:"))).toBe(true);
-    // Inget spärrat sökresultat får hamna i cachen.
-    const srch = keys.filter((k) => k.startsWith("srchCache:"));
-    for (const k of srch) {
-      expect(Object.values(env.local[k] as Record<string, any>).every((e) => e.lookup === "found" || e.lookup === "no_match")).toBe(true);
+    const calls = fetchMock.mock.calls.filter((c) => isDecorate(String(c[0])));
+    expect(calls).toHaveLength(3);
+    for (const [, init] of calls) {
+      expect(init.method).toBe("PUT");
+      expect(JSON.parse(init.body)).toEqual(["p-1", "p-2", "p-3", "p-4"]);
+      expect(init.headers).toMatchObject({
+        "X-CSRF-TOKEN": "TEST-TOKEN",
+        "ecom-request-source": "web",
+        "ecom-request-source-version": "v1",
+      });
     }
   });
 
-  it("hämtar källbutikens sortiment bara en gång (inte en gång för namn och en gång som butik)", async () => {
-    route(3);
+  it("namn och retailerProductId kommer från prisuppslaget (inga sortimentsanrop för korgen)", async () => {
+    route(2);
+    const resp = await compare();
+    expect(resp.data.cartItems.map((i: any) => [i.name, i.retailerProductId])).toEqual([
+      ["Mjölk Arla", "R1"],
+      ["Smör Bregott", "R2"],
+      ["Kaffe Gevalia", "R3"],
+      ["Bröd Pågen", "R4"],
+    ]);
+    expect(callsTo("v5/product-pages")).toBe(0);
+  });
+
+  it("kampanjer i en ANNAN butik räknas in (2 för 30 kr vid antal 2)", async () => {
+    route(3, undefined, (sid) =>
+      sid === "st1" ? { promos: { 1: [{ description: "2 för 30 kr", requiredProductQuantity: 2 }] } } : {}
+    );
+    const resp = await compare();
+    const st1 = resp.data.stores.find((s: any) => s.storeId === "st1");
+    const p1 = st1.products.find((p: any) => p.productId === "p-1");
+    expect(p1).toMatchObject({ price: 15, ordinaryPrice: 22, available: true }); // hyllpris 20+2
+    // 2×15 + 2×(30+2) + 10+2 + 15+2 = 30 + 64 + 12 + 17
+    expect(st1.totalPrice).toBeCloseTo(123, 5);
+  });
+
+  it("en vara som butiken inte säljer markeras 'saknas' och butiken rankas som ofullständig", async () => {
+    route(3, undefined, (sid) => (sid === "st0" ? { omit: [4] } : {}));
+    const resp = await compare();
+    const st0 = resp.data.stores.find((s: any) => s.storeId === "st0");
+    expect(st0.availableCount).toBe(3);
+    expect(st0.products.find((p: any) => p.productId === "p-4")).toMatchObject({
+      available: false,
+      lookup: "no_match",
+    });
+    expect(resp.data.stores[resp.data.stores.length - 1].storeId).toBe("st0");
+    expect(resp.data.cheapestStoreId).not.toBe("st0");
+  });
+
+  it("sparar inte spärrade svar i cachen", async () => {
+    route(4, (u) => (isDecorate(u) && u.includes("/stores/st1/") ? res(429, {}, { "retry-after": "120" }) : undefined));
     await compare();
-    expect(callsTo("/stores/home/api/webproductpagews/v5")).toBe(2);
+    const keys = Object.keys(env.local).filter((k) => k.startsWith("decCache:"));
+    expect(keys).toContain("decCache:home");
+    for (const k of keys) {
+      expect(Object.values(env.local[k] as Record<string, any>).every((e) => e.lookup === "found" || e.lookup === "no_match")).toBe(true);
+    }
+    expect(keys).not.toContain("decCache:st1");
   });
 
   it("loggar alla anrop löpande i storage.local", async () => {
@@ -227,6 +294,34 @@ describe("jämförelse med många butiker", () => {
     const log = env.local.callLog as any[];
     expect(log.length).toBe(fetchMock.mock.calls.length);
     expect(log.every((r) => r.outcome === "ok")).toBe(true);
+    expect(log.filter((r) => r.kind === "decorate")).toHaveLength(4);
+  });
+
+  it("rapporterar varor där korgpriset är lägre än uppslaget (t.ex. Stammis)", async () => {
+    // p-3 kostar 10 på hyllan men 8 i korgen (medlemspris som decorate inte visar)
+    fetchMock.mockImplementation(async (input: unknown, init: { body: string }) => {
+      const url = String(input);
+      if (url.includes("/store/v1")) return res(200, makeStores(2));
+      if (url.includes("/carts/active"))
+        return res(200, {
+          items: CART.items.map((i) =>
+            i.productId === "p-3" ? { ...i, finalPrice: { amount: "8.00" } } : i
+          ),
+        });
+      if (isDecorate(url)) return res(200, decorateBody(url, init));
+      return res(404);
+    });
+    await compare();
+    const r = await report();
+    expect(r.priceGapItems).toBe(1);
+  });
+
+  it("utan ICA-flik: tydligt fel och inga prisanrop", async () => {
+    route(3);
+    env.chromeStub.tabs.query = async () => [];
+    const resp = await compare();
+    expect(resp).toMatchObject({ type: "COMPARISON_ERROR", error: "NO_ICA_TAB" });
+    expect(callsTo(DECORATE)).toBe(0);
   });
 });
 
@@ -252,26 +347,21 @@ describe("korgkontroll i popupen", () => {
 });
 
 describe("spärr under körningen", () => {
-  it("slutar söka efter första 429, markerar varor som spärrade (inte saknade) och pausar", async () => {
-    // Övriga butiker saknar vara 3 och 4 i sortimentet → de måste sökas, och sökningen spärras.
-    route(4, (u) => {
-      if (u.includes("v6/product-pages/search")) return res(429, {}, { "retry-after": "120" });
-      if (u.includes("/stores/st") && u.includes("v5/product-pages")) return res(200, catalogue([1, 2]));
-      return undefined;
-    });
+  it("slutar efter första 429, markerar varor som spärrade (inte saknade) och pausar", async () => {
+    // Hemmabutiken går bra, men butik st0 spärras: butikerna efter hinner inte kontrolleras.
+    route(5, (u) => (isDecorate(u) && !u.includes("/stores/home/") ? res(429, {}, { "retry-after": "120" }) : undefined));
     const resp = await compare();
-    expect(resp.type).toBe("COMPARISON_RESULT");
+    expect(resp.type).toBe("COMPARISON_RESULT"); // hemmabutiken räcker som delresultat
 
     const r = await report();
     expect(r.blocked).toBeGreaterThanOrEqual(1);
     expect(r.firstBlock).toMatchObject({ status: 429 });
     expect(r.pausedUntil).toBeGreaterThan(Date.now());
-    // Sökningarna avbröts direkt: högst så många som samtidighetsgränsen (2), inte alla 8
-    expect(callsTo("v6/product-pages/search")).toBeLessThanOrEqual(2);
+    // Anropen avbröts direkt: hemmabutiken + högst så många som samtidighetsgränsen (2)
+    expect(callsTo(DECORATE)).toBeLessThanOrEqual(3);
 
-    // Ingen vara får visas som "saknas" bara för att den inte kunde kontrolleras
+    // Spärrade butiker utelämnas hellre än att visa "allt saknas"; ingen vara får se saknad ut
     const lookups = resp.data.stores.flatMap((s: any) => s.products.map((p: any) => p.lookup)).filter(Boolean);
-    expect(lookups.length).toBeGreaterThan(0);
     expect(lookups.every((l: string) => ["blocked", "not_checked"].includes(l))).toBe(true);
 
     // Kretsen är öppen och sparad
@@ -281,7 +371,7 @@ describe("spärr under körningen", () => {
   });
 
   it("nästa jämförelse under pausen skickar INGA anrop och visar pausmeddelande", async () => {
-    route(4, (u) => (u.includes("v6/product-pages/search") ? res(429) : undefined));
+    route(4, (u) => (isDecorate(u) ? res(429) : undefined));
     await compare();
     await report();
     fetchMock.mockClear();
@@ -304,23 +394,33 @@ describe("spärr under körningen", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("alla sortimentsanrop spärrade → tydligt spärrfel, inte 'NO_STORE_DATA'", async () => {
-    route(4, (u) => (u.includes("v5/product-pages") && !u.includes("/stores/home/") ? res(429) : undefined));
-    // Hemmabutikens sortiment lyckas (behövs för korgen); övriga spärras vid första anropet
+  it("spärr redan på hemmabutikens prisuppslag → paus (ingen jämförelse att visa)", async () => {
+    route(4, (u) => (isDecorate(u) ? res(429, {}, { "retry-after": "60" }) : undefined));
     const resp = await compare();
-    expect(resp.type).toBe("COMPARISON_RESULT"); // hemmabutiken räcker som delresultat
-    const r = await report();
-    expect(r.blocked).toBeGreaterThanOrEqual(1);
+    expect(resp.type).toBe("COMPARISON_ERROR");
+    expect(resp.error).toMatch(/^BLOCKED_HTTP_429|^BUDGET_PAUSED/);
+    expect((env.local.budgetState as any).circuit).toBe("open");
   });
 
-  it("butik vars sortiment misslyckades utesluts i stället för att visa 'allt saknas'", async () => {
-    // 500-fel (ingen spärr) på en butiks sortiment
-    route(4, (u) => (u.includes("/stores/st0/api/webproductpagews/v5") ? res(500) : undefined));
+  it("CSRF-fel (403 + ecom-csrf-failure) är INTE en spärr: ingen paus, tydligt fel", async () => {
+    route(4, (u) => (isDecorate(u) ? res(403, "", { "ecom-csrf-failure": "true" }) : undefined));
+    const resp = await compare();
+    expect(resp).toMatchObject({ type: "COMPARISON_ERROR", error: "ICA_TOKEN_STALE" });
+    expect(callsTo(DECORATE)).toBeLessThanOrEqual(2); // stannar direkt (högst samtidighetsgränsen)
+    expect((env.local.budgetState as any).circuit).not.toBe("open");
+    // Nästa försök (efter att fliken laddats om) kan köra direkt – ingen paus.
+    fetchMock.mockClear();
+    route(4);
+    const again = await compare();
+    expect(again.type).toBe("COMPARISON_RESULT");
+  });
+
+  it("butik vars prisuppslag misslyckades (500) utesluts i stället för att visa 'allt saknas'", async () => {
+    route(4, (u) => (isDecorate(u) && u.includes("/stores/st0/") ? res(500) : undefined));
     const resp = await compare();
     expect(resp.data.stores.map((s: any) => s.storeId)).not.toContain("st0");
+    expect(resp.data.stores).toHaveLength(3);
     const r = await report();
     expect(r.failedCatalogueStores).toBe(1);
-    // och inga sökningar skickades för den butiken
-    expect(callsTo("/stores/st0/api/webproductpagews/v6")).toBe(0);
   });
 });

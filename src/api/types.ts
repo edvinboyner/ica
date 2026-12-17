@@ -178,7 +178,11 @@ export interface ComparisonSessionCache {
 /** Shown in popup while GET_COMPARISON runs */
 export interface ComparisonProgressState {
   status: "running";
-  /** cart | stores_list | store_catalogues | iframe_fallback */
+  /**
+   * cart | stores_list | store_catalogues | iframe_fallback.
+   * store_catalogues = "hämtar priser per butik" (decorate, ett anrop per butik);
+   * iframe_fallback används inte längre av jämförelsen men finns kvar för popupen.
+   */
   step: "cart" | "stores_list" | "store_catalogues" | "iframe_fallback";
   current: number;
   total: number;
