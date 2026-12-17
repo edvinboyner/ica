@@ -448,6 +448,24 @@ describe("återanvändning av sparade priser", () => {
     expect((env.local["decCache:st0"] as any)["p-1"]).toMatchObject({ found: false });
   });
 
+  it("tomt 200-svar för ett anrop med många id är misstänkt: butiken räknas som fel och sparas inte", async () => {
+    // t.ex. ändrat svarsformat – får inte låta hela butiken se tom ut ("allt saknas") i 6 timmar
+    route(3, (u) => (isDecorate(u) && u.includes("/stores/st0/") ? res(200, { products: [] }) : undefined));
+    const resp = await compare(); // korgen har 4 varor
+    expect(resp.data.stores.map((x: any) => x.storeId)).not.toContain("st0");
+    expect(resp.data.pendingStores).toEqual([expect.objectContaining({ storeId: "st0", reason: "error" })]);
+    expect(env.local["decCache:st0"]).toBeUndefined();
+  });
+
+  it("tomt svar för en korg med bara en vara är legitimt (butiken säljer den inte)", async () => {
+    route(3, undefined, (sid) => (sid === "st0" ? { omit: [1] } : {}));
+    cartNow = cartOf([1], 1);
+    const resp = await compare();
+    const st0 = resp.data.stores.find((x: any) => x.storeId === "st0");
+    expect(st0.products[0]).toMatchObject({ available: false, lookup: "no_match" });
+    expect(resp.data.pendingStores).toEqual([]);
+  });
+
   it("fyllnad läggs aldrig till i en butik som redan har allt i cachen (inga anrop alls)", async () => {
     route(3);
     cartNow = cartOf([1, 2], 1);

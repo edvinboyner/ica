@@ -295,6 +295,8 @@ async function applyCartInMainWorld(
 
 /** Hur många decorate-anrop som reserveras från budgeten åt gången. */
 const DECORATE_BATCH_CALLS = 6;
+/** Så många id eller fler i ett anrop som ger tomt svar räknas som misstänkt (se runComparison). */
+const DECORATE_EMPTY_SUSPECT_MIN_IDS = 4;
 /** Högsta antal fyllnadsvaror ur historiken som läggs till i ett anrop. */
 const DECORATE_PADDING_CAP = 12;
 /** Samtidiga anrop i sidan (lågt – jämnt tempo i stället för bursts). */
@@ -629,7 +631,13 @@ async function runComparison(
       recorder.record(raw);
       await budget.report(call.status, retryAfterSec);
       // Anropsnivå: ok → "found", 429/403/405/202 → "blocked", annars "error".
-      const outcome = lookupStatusFor({ ...raw, matched: true });
+      let outcome = lookupStatusFor({ ...raw, matched: true });
+      // Ett 200-svar utan en enda produkt för ett anrop med många id är misstänkt (ändrat
+      // svarsformat eller halvt svar), inte "butiken säljer ingenting av detta". Behandla det
+      // som fel så att det inte sparas i cachen och inte får hela butiken att se tom ut.
+      if (outcome === "found" && call.products.length === 0 && group.items.length >= DECORATE_EMPTY_SUSPECT_MIN_IDS) {
+        outcome = "error";
+      }
       if (outcome === "blocked") stop = true; // captcha/spärr: inga fler anrop alls
 
       for (const item of group.items) {
