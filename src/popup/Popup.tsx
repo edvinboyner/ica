@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import StoreComparison from "./StoreComparison";
 import CallReportPanel from "./CallReportPanel";
 import type { CallReport } from "../api/callLog";
+import type { BudgetState } from "../api/callBudget";
 import type {
   ComparisonResult,
   RebuildSessionState,
@@ -29,6 +30,8 @@ export default function Popup() {
     useState<ComparisonProgressState | null>(null);
   // Anropslogg från senaste körningen (sparas av service workern)
   const [callReport, setCallReport] = useState<CallReport | null>(null);
+  // Budgetens tillstånd: när en spärr pausat alla anrop (epoch ms) och vilken status som utlöste den
+  const [pause, setPause] = useState<{ until: number; status: number | null } | null>(null);
 
   // Load persisted state on mount
   useEffect(() => {
@@ -86,6 +89,32 @@ export default function Popup() {
       }
     );
   }, []);
+
+  // Läs budgetens pausstatus (chrome.storage.local) och följ ändringar.
+  useEffect(() => {
+    const toPause = (b: BudgetState | undefined) =>
+      b && b.circuit !== "closed" && b.blockedUntil !== null && b.blockedUntil > Date.now()
+        ? { until: b.blockedUntil, status: b.lastBlockStatus }
+        : null;
+    chrome.storage.local.get("budgetState", (r) => setPause(toPause(r.budgetState as BudgetState)));
+    const onChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area === "local" && changes.budgetState) {
+        setPause(toPause(changes.budgetState.newValue as BudgetState | undefined));
+      }
+    };
+    chrome.storage.onChanged.addListener(onChange);
+    return () => chrome.storage.onChanged.removeListener(onChange);
+  }, []);
+
+  // Släpp pausbannern när tiden gått ut.
+  useEffect(() => {
+    if (!pause) return;
+    const id = setTimeout(() => setPause(null), Math.max(0, pause.until - Date.now()) + 500);
+    return () => clearTimeout(id);
+  }, [pause]);
 
   useEffect(() => {
     const onMsg = (msg: { type?: string }) => {
@@ -235,11 +264,25 @@ export default function Popup() {
           onEditZip={() => setEditingZip(true)}
         />
 
+        {/* Spärr: alla anrop pausade tills tiden gått ut */}
+        {pause && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 leading-snug space-y-0.5">
+            <p className="font-semibold">
+              Pausad{pause.status ? ` efter spärr (HTTP ${pause.status})` : ""} till{" "}
+              {formatClock(pause.until)}.
+            </p>
+            <p>
+              Inga anrop skickas till ICA under pausen. Öppna gärna ICA-fliken och lös en
+              eventuell botcheck själv, och vänta sedan till klockslaget ovan.
+            </p>
+          </div>
+        )}
+
         {/* Status / action */}
         {view === "idle" && (
           <button
             onClick={runComparison}
-            disabled={!storeId && !savedZip}
+            disabled={(!storeId && !savedZip) || pause !== null}
             className="w-full bg-[#e3000b] disabled:bg-gray-300 text-white font-semibold py-2.5 rounded-lg transition-colors hover:bg-[#c20009] active:bg-[#a80007]"
           >
             Jämför priser
@@ -483,7 +526,26 @@ function ZipSection({
   );
 }
 
+/** Klockslag (HH:MM) för en epoch-tid. */
+function formatClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
+}
+
 function humanizeError(code: string): string {
+  // Budgeten pausar alla anrop efter en spärr (eller när anropsbudgeten är slut).
+  const paused = code?.match(/BUDGET_PAUSED:(\d+):(\w+):(\d+)/);
+  if (paused) {
+    const until = Number(paused[1]);
+    const when = until > 0 ? ` Försök igen efter ${formatClock(until)}.` : "";
+    if (paused[2] === "probe_pending") {
+      return "Ett provanrop pågår efter en tidigare spärr. Vänta en stund och försök igen.";
+    }
+    if (paused[2] === "too_long") {
+      return `Anropsbudgeten är slut för nu, så körningen avbröts.${when}`;
+    }
+    const status = Number(paused[3]);
+    return `Pausad efter spärr från ICA${status ? ` (HTTP ${status})` : ""}.${when}`;
+  }
   // Spärr (429/403/202) – inte samma sak som utloggning. 403 är tvetydigt.
   const blocked = code?.match(/BLOCKED_HTTP_(\d{3})/);
   if (blocked) {

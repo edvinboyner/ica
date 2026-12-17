@@ -33,8 +33,34 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
     .map(([status, n]) => `${status === "0" ? "inget svar" : status} ×${n}`)
     .join(", ");
 
+  // Äldre rapporter i sessionen saknar de nya fälten – därför ?? nedan.
+  const storesCompared = report.storesCompared ?? 0;
+  const storesAvailable = report.storesAvailable ?? 0;
+
   return (
     <div className="space-y-2">
+      {storesAvailable > storesCompared && (
+        <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-700 leading-snug">
+          Jämförde {storesCompared} av {storesAvailable} butiker. Antalet begränsas
+          tillfälligt för att hålla anropen nere (fler butiker = fler anrop).
+        </div>
+      )}
+
+      {report.searchSkipped && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+          Ingen ICA-flik var öppen, så varusökningen hoppades över. Varor som inte finns i
+          butikens sortiment visas som &quot;Ej kontrollerad&quot;. Öppna
+          handlaprivatkund.ica.se och kör om.
+        </div>
+      )}
+
+      {report.pausedUntil != null && report.blocked === 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 leading-snug">
+          Körningen pausades av anropsbudgeten. Varor som inte hunnit kontrolleras visas som
+          &quot;Ej kontrollerad&quot;.
+        </div>
+      )}
+
       {report.blocked > 0 && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 leading-snug space-y-0.5">
           <p className="font-semibold">

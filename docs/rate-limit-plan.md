@@ -1,8 +1,27 @@
 # Plan: färre ICA-anrop och hantering av spärr
 
-Status 2026-12-17: **steg 1–2 klara, steg 3 (design) skriven men ej byggd.**
-Nästa steg är att testa den *nuvarande* lösningen i en riktig Chrome (se
-"Testprotokoll") och först därefter avgöra vad som ska byggas.
+Status 2026-12-17: **steg 1–2 klara och byggda (callBudget + spärrbrytare + tester).
+Steg 3 (priscache, planerare, butiksväljare i UI) är ej byggt.**
+
+Observation från ett riktigt test: den *gamla* tillägget utlöste botcheck och en
+CloudFront-403 ("Request blocked"). Det stämmer med en hastighetsbaserad regel
+men bevisar den inte. Den nya versionen är ännu inte körd mot ICA.
+
+Byggt i steg 2 (utöver steg 1):
+- `src/api/callBudget.ts` – glidande fönster (standard 60 anrop/5 min, ≥ 1 s
+  mellan anrop), spärrbrytare (stängd/öppen/halvöppen med ett provanrop),
+  exponentiell paus (5, 10, 20, max 30 min), `Retry-After` respekteras, budgeten
+  sänks till 80 % av antalet anrop vid första naturliga spärr. Persistens i
+  `storage.local`.
+- Tillfälligt tak: högst **6 butiker per körning** (`MAX_STORES_PER_RUN`,
+  hemmabutik först, därefter heuristisk formatordning – ej verifierad).
+- Sökningar grupperas per butik (samma butik + samma sökord = ett anrop), körs
+  med låg samtidighet och avbryts vid första 429/403/202.
+- Korgkontrollen i popupen är 1 anrop (förut 3).
+- Popup: paus-banner med klockslag, "Jämförde X av Y butiker", skillnad mellan
+  *Ej kontrollerad* och *Saknas*.
+- Tester: 202 st (budget, klient med mockade svar, injicerade funktioner,
+  integrationstest av service workern). Inga riktiga ICA-anrop görs i testerna.
 
 ## Bakgrund och hypotes
 
@@ -162,7 +181,7 @@ Förväntad effekt (N = 20, antagande: de flesta varor behöver sökning):
 kall körning med 6 butiker ≲ 134 anrop (≈ 11 min vid 60/5 min), samma korg igen
 inom 12 h = 1 anrop, en tillagd vara ≈ 7 anrop, popup öppnad = 1 anrop.
 
-## Beslut (ej fattade – väntar på testet)
+## Beslut (ej formellt bekräftade; steg 2 byggdes med rekommendationerna)
 
 1. Antal butiker: standard 6 (hemmabutik + 5), max 10. *Rek: 6.*
 2. Budget: 60 anrop per 5 min, anpassas nedåt vid verkliga spärrar. *Rek: 60.*

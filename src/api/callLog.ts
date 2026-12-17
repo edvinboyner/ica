@@ -66,6 +66,29 @@ export interface RawCall {
   at: number;
   /** Bara för sökningar: hittades varan i svaret? */
   matched?: boolean;
+  /** Retry-After från ICA i sekunder, om den fanns */
+  retryAfterSec?: number;
+  /**
+   * Värdet i svarshuvudet x-amzn-waf-action om det fanns (t.ex. "captcha" /
+   * "challenge") – visar att det är en WAF-utmaning och inte ett vanligt fel.
+   */
+  waf?: string;
+}
+
+/**
+ * Tolkar Retry-After (antingen sekunder eller ett HTTP-datum) till sekunder.
+ * Returnerar undefined om värdet saknas eller inte går att tolka.
+ */
+export function parseRetryAfter(
+  value: string | null | undefined,
+  now: number = Date.now()
+): number | undefined {
+  if (!value) return undefined;
+  const v = value.trim();
+  if (/^\d+$/.test(v)) return Number(v);
+  const t = Date.parse(v);
+  if (!Number.isFinite(t)) return undefined;
+  return Math.max(0, Math.ceil((t - now) / 1000));
 }
 
 /** Klassificerad anropspost. */
@@ -221,6 +244,13 @@ export interface CallReport {
   noMatch: number;
   /** Butiker där båda sortimentsanropen misslyckades (visas annars som "allt saknas") */
   failedCatalogueStores: number;
+  /** Hur många butiker som jämfördes, av hur många som fanns (butiksbegränsning) */
+  storesCompared: number;
+  storesAvailable: number;
+  /** True om varusökningen hoppades över (ingen ICA-flik öppen) */
+  searchSkipped: boolean;
+  /** Om budgeten pausade körningen: tidpunkt (epoch ms) då anrop får prövas igen */
+  pausedUntil: number | null;
   /** Högsta antal anrop i något 5-minutersfönster under den här körningen */
   peakIn5Min: number;
   /** Alla anrop de senaste 5 min, inkl. andra operationer (t.ex. korgkontroll) */
@@ -233,6 +263,15 @@ export interface CallReport {
 
 export interface ReportOptions {
   failedCatalogueStores?: number;
+  storesCompared?: number;
+  storesAvailable?: number;
+  searchSkipped?: boolean;
+  pausedUntil?: number | null;
+  /**
+   * Antal VAROR (inte anrop) där sökningen svarade utan träff. Behövs eftersom flera
+   * varor kan dela ett sökanrop; om det saknas räknas anrop utan träff.
+   */
+  noMatchItems?: number;
   /** Antal anrop senaste 5 min enligt den persisterade loggen */
   callsLast5Min?: number;
   /** Hela den persisterade loggen, för 5-minutersräkningen vid första spärren */
@@ -270,8 +309,12 @@ export function buildCallReport(
     byStatus,
     byOutcome,
     blocked: byOutcome.blocked,
-    noMatch,
+    noMatch: options.noMatchItems ?? noMatch,
     failedCatalogueStores: options.failedCatalogueStores ?? 0,
+    storesCompared: options.storesCompared ?? 0,
+    storesAvailable: options.storesAvailable ?? 0,
+    searchSkipped: options.searchSkipped ?? false,
+    pausedUntil: options.pausedUntil ?? null,
     peakIn5Min: peakInWindow(records),
     callsLast5Min: options.callsLast5Min ?? countInWindow(records, now),
     firstBlock: findFirstBlock(records, options.windowLog ?? records),

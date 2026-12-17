@@ -9,9 +9,20 @@ import type {
 import {
   isBlockedStatus,
   NO_RESPONSE_STATUS,
+  parseRetryAfter,
   type CallKind,
   type CallRecorder,
 } from "./callLog";
+import { BudgetPausedError, type CallBudget } from "./callBudget";
+
+/**
+ * Det varje ICA-anrop behöver: loggning och (valfritt) den gemensamma budgeten.
+ * Båda är valfria så att funktioner kan anropas utan dem (t.ex. i tester).
+ */
+export interface ApiContext {
+  recorder?: CallRecorder;
+  budget?: CallBudget;
+}
 
 const STORE_API_BASE = "https://handla.ica.se/api";
 const SHOP_API_BASE = "https://handlaprivatkund.ica.se/stores";
@@ -28,16 +39,18 @@ export class IcaHttpError extends Error {
 }
 
 /**
- * Gemensam fetch-wrapper. Varje anrop – även misslyckade – loggas i `recorder`.
+ * Gemensam fetch-wrapper. Varje anrop går först via budgeten (kan kasta
+ * BudgetPausedError vid paus) och loggas sedan – även misslyckade.
  *   401            → NOT_LOGGED_IN
- *   429 / 403 / 202 → BLOCKED_HTTP_<status> (tidigare: 403 → NOT_LOGGED_IN, 202 → json()-fel)
+ *   429 / 403 / 202 → BLOCKED_HTTP_<status> (öppnar budgetens spärrbrytare)
  *   övrigt !ok      → HTTP <status>
  */
 async function apiFetch<T>(
   url: string,
   kind: CallKind,
-  recorder?: CallRecorder
+  ctx?: ApiContext
 ): Promise<T> {
+  await ctx?.budget?.acquire(kind);
   const at = Date.now();
   let res: Response;
   try {
@@ -46,10 +59,20 @@ async function apiFetch<T>(
       headers: { Accept: "application/json" },
     });
   } catch (err) {
-    recorder?.record({ kind, status: NO_RESPONSE_STATUS, at });
+    ctx?.recorder?.record({ kind, status: NO_RESPONSE_STATUS, at });
+    await ctx?.budget?.report(NO_RESPONSE_STATUS);
     throw err;
   }
-  recorder?.record({ kind, status: res.status, at });
+  const retryAfterSec = parseRetryAfter(res.headers?.get("retry-after"));
+  const waf = res.headers?.get("x-amzn-waf-action") ?? undefined;
+  ctx?.recorder?.record({
+    kind,
+    status: res.status,
+    at,
+    ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    ...(waf ? { waf } : {}),
+  });
+  await ctx?.budget?.report(res.status, retryAfterSec);
   if (res.status === 401) throw new IcaHttpError(401, "NOT_LOGGED_IN");
   if (isBlockedStatus(res.status)) {
     throw new IcaHttpError(res.status, `BLOCKED_HTTP_${res.status}`);
@@ -60,10 +83,10 @@ async function apiFetch<T>(
 
 export async function fetchStoresForZip(
   zipCode: string,
-  recorder?: CallRecorder
+  ctx?: ApiContext
 ): Promise<Store[]> {
   const url = `${STORE_API_BASE}/store/v1?zip=${zipCode}&customerType=B2C`;
-  const data = await apiFetch<StoreResponse>(url, "stores", recorder);
+  const data = await apiFetch<StoreResponse>(url, "stores", ctx);
   return data.forHomeDelivery.filter((s) => s.deliveryMethods.includes("HOME_DELIVERY"));
 }
 
@@ -72,6 +95,8 @@ export interface StoreCatalogue {
   products: Product[];
   /** 0–2: hur många av de två anropen (web/lihp) som misslyckades */
   failedCalls: number;
+  /** Hur många unika varor tag=lihp tillförde utöver tag=web (avgör om det anropet behövs) */
+  lihpAdded: number;
 }
 
 /**
@@ -85,18 +110,25 @@ export interface StoreCatalogue {
  */
 export async function fetchStoreCatalogue(
   storeId: string,
-  recorder?: CallRecorder
+  ctx?: ApiContext
 ): Promise<StoreCatalogue> {
   const base =
     `${SHOP_API_BASE}/${storeId}/api/webproductpagews/v5/product-pages?limit=300&offset=0`;
+  // En paus från budgeten får INTE sväljas som ett vanligt fel – då skulle butiken
+  // se ut att sakna allt. Övriga fel ger som förut en tom lista för den taggen.
+  const tolerate = (e: unknown): null => {
+    if (e instanceof BudgetPausedError) throw e;
+    return null;
+  };
   const [r1, r2] = await Promise.all([
-    apiFetch<ProductPagesResponse>(`${base}&tag=web`, "catalogue", recorder).catch(() => null),
-    apiFetch<ProductPagesResponse>(`${base}&tag=lihp`, "catalogue", recorder).catch(() => null),
+    apiFetch<ProductPagesResponse>(`${base}&tag=web`, "catalogue", ctx).catch(tolerate),
+    apiFetch<ProductPagesResponse>(`${base}&tag=lihp`, "catalogue", ctx).catch(tolerate),
   ]);
 
   const seen = new Set<string>();
   const products: Product[] = [];
-  for (const data of [r1, r2]) {
+  let lihpAdded = 0;
+  for (const [idx, data] of [r1, r2].entries()) {
     for (const g of data?.productGroups ?? []) {
       for (const pw of g.products ?? []) {
         if (!pw.product) continue;
@@ -104,28 +136,41 @@ export async function fetchStoreCatalogue(
         if (!seen.has(key)) {
           seen.add(key);
           products.push(pw.product);
+          if (idx === 1) lihpAdded += 1;
         }
       }
     }
   }
-  return { products, failedCalls: [r1, r2].filter((r) => r === null).length };
+  return { products, failedCalls: [r1, r2].filter((r) => r === null).length, lihpAdded };
 }
 
 /** Bakåtkompatibel wrapper som bara returnerar produkterna. */
 export async function fetchAllProductsForStore(
   storeId: string,
-  recorder?: CallRecorder
+  ctx?: ApiContext
 ): Promise<Product[]> {
-  return (await fetchStoreCatalogue(storeId, recorder)).products;
+  return (await fetchStoreCatalogue(storeId, ctx)).products;
+}
+
+export interface FetchCartOptions {
+  /**
+   * Hämta sortimentet för att fylla i namn och retailerProductId (2 extra anrop).
+   * Korgkontrollen i popupen behöver bara productId + antal och sätter detta till false.
+   */
+  enrich?: boolean;
+  /** Hur sortimentet hämtas (så att körningen kan återanvända det för källbutiken). */
+  loadCatalogue?: (storeId: string) => Promise<Product[]>;
 }
 
 export async function fetchActiveCart(
   storeId: string,
-  recorder?: CallRecorder
+  ctx?: ApiContext,
+  options: FetchCartOptions = {}
 ): Promise<CartItem[]> {
+  const { enrich = true, loadCatalogue } = options;
   const url = `${SHOP_API_BASE}/${storeId}/api/cart/v1/carts/active`;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const data = await apiFetch<any>(url, "cart", recorder);
+  const data = await apiFetch<any>(url, "cart", ctx);
 
   // Cart API returns only productId + quantity — no names.
   // Some ICA API versions nest product details under item.product; try both.
@@ -143,9 +188,13 @@ export async function fetchActiveCart(
     };
   });
 
+  if (!enrich) return items;
+
   // Enrich with name + retailerProductId from the full product catalogue
   try {
-    const allProducts = await fetchAllProductsForStore(storeId, recorder);
+    const allProducts = loadCatalogue
+      ? await loadCatalogue(storeId)
+      : await fetchAllProductsForStore(storeId, ctx);
     const productMap = new Map<string, Product>();
     for (const p of allProducts) productMap.set(p.productId, p);
     for (const item of items) {

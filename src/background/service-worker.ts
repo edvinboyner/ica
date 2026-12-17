@@ -2,6 +2,8 @@ import {
   fetchStoresForZip,
   fetchActiveCart,
   fetchStoreCatalogue,
+  type ApiContext,
+  type StoreCatalogue,
 } from "../api/icaClient";
 import {
   buildCallReport,
@@ -9,12 +11,33 @@ import {
   createCallRecorder,
   lookupStatusFor,
   mergeCallLog,
+  parseRetryAfter,
   type CallRecord,
   type CallRecorder,
   type CallReport,
   type LookupStatus,
   type RawCall,
 } from "../api/callLog";
+import {
+  BudgetPausedError,
+  DEFAULT_BUDGET_CONFIG,
+  createCallBudget,
+  type BudgetState,
+  type CallBudget,
+} from "../api/callBudget";
+import {
+  MAX_STORES_PER_RUN,
+  groupSearchJobs,
+  selectStores,
+  type SearchGroup,
+  type SearchItemResult,
+  type SearchJob,
+  type SearchRunOptions,
+} from "../utils/runPlanning";
+import {
+  iframeLookupInMainWorld,
+  readProductEntitiesInMainWorld,
+} from "./mainWorld";
 import {
   buildProductMatches,
   buildStorePrice,
@@ -105,205 +128,6 @@ async function saveState(patch: Partial<StoredState>) {
 }
 
 // ─── Direct search-API lookup (injected into MAIN world via chrome.scripting) ─
-
-/**
- * Self-contained function injected via chrome.scripting.executeScript world:"MAIN".
- * Must not reference any module-level variables — Chrome serialises it via .toString().
- *
- * Replaces the old iframe approach: instead of loading full SPA pages we call
- * ICA's v6 search endpoint directly via fetch(). Running in MAIN world means
- * the request is same-origin with session cookies → no WAF issues, no DOM work.
- *
- * Endpoint: /stores/{id}/api/webproductpagews/v6/product-pages/search
- * Returns `decoratedProducts` with a `promotions` array that includes stammis /
- * multi-buy deals ("2 för 135 kr", "6 för 20 kr" etc.).
- *
- * Uses a flat worker-pool so at most MAX_CONCURRENT requests are in-flight at
- * once — JS is single-threaded so nextIndex++ is race-free.
- */
-async function iframeLookupInMainWorld(
-  jobs: Array<{ storeId: string; productName: string; retailerProductId: string; quantity: number }>
-): Promise<
-  Array<{
-    storeId: string;
-    retailerProductId: string;
-    price: number | null;
-    available: boolean;
-    maxDealUnits?: number;
-    /**
-     * Rå HTTP-status för sökanropet (0 = inget giltigt svar, t.ex. nätverksfel
-     * eller oläsbar body). Klassificeras i service workern – den här funktionen
-     * körs i sidans MAIN world och kan inte importera något.
-     */
-    status: number;
-    /** Hittades varan i svaret? (false vid 200 utan träff = varan saknas) */
-    matched: boolean;
-    /** Starttid (ms) för anropet, 0 om inget anrop gjordes */
-    at: number;
-  }>
-> {
-  const MAX_CONCURRENT = 30;
-
-  const results: Array<{
-    storeId: string;
-    retailerProductId: string;
-    price: number | null;
-    available: boolean;
-    maxDealUnits?: number;
-    status: number;
-    matched: boolean;
-    at: number;
-  }> = jobs.map((j) => ({
-    storeId: j.storeId,
-    retailerProductId: j.retailerProductId,
-    price: null,
-    available: false,
-    status: 0,
-    matched: false,
-    at: 0,
-  }));
-
-  let nextIndex = 0;
-
-  async function worker() {
-    while (true) {
-      const i = nextIndex++;
-      if (i >= jobs.length) break;
-      const job = jobs[i];
-      try {
-        // Use first 2 letter-starting words as search term — more specific than
-        // a single word but still broad enough for the API to return a match.
-        // Single-word searches like "Kaffe" can return 30 unrelated products and
-        // miss the specific item (e.g. "Kaffe Ebony Mörkrost 450g Gevalia").
-        // We filter out tokens starting with digits (weights: "450g", "33cl", "1-pack").
-        const parts = job.productName
-          .split(/\s+/)
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .filter((w: any) => /^[a-zA-ZåäöÅÄÖ]/.test(w));
-        const q = encodeURIComponent(parts.slice(0, 2).join(" ") || job.productName);
-        const url =
-          `/stores/${job.storeId}/api/webproductpagews/v6/product-pages/search` +
-          `?q=${q}&maxPageSize=30&maxProductsToDecorate=30&tag=web`;
-        results[i].at = Date.now();
-        const resp = await fetch(url, { credentials: "include" });
-        // Spara statusen direkt – även för misslyckade svar – så att "spärrad"
-        // (429/403/202) kan skiljas från "varan saknas" (200 utan träff).
-        results[i].status = resp.status;
-        // 202 räknas som ok av fetch men är ingen produktlista (utmaning/väntan).
-        if (!resp.ok || resp.status === 202) continue;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        let data: any;
-        try {
-          data = await resp.json();
-        } catch {
-          // 200 med oläsbar body: inget giltigt svar → status 0 (utfall: fel)
-          results[i].status = 0;
-          continue;
-        }
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const products: any[] = (data.productGroups ?? []).flatMap(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (g: any) => g.decoratedProducts ?? g.products ?? []
-        );
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const match: any = products.find(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (p: any) => p.retailerProductId === job.retailerProductId
-        );
-        if (!match) continue; // 200 utan träff: status 200 + matched=false → "saknas"
-        results[i].matched = true;
-
-        // Take the lower of price.amount (regular shelf) and price.current.amount
-        // (active campaign price), if both are present in the v6 response.
-        // price.current.amount captures single-item stammispriser ("20 kr/st") for
-        // products not in the bulk catalogue — where Math.min(catalog, fetch)
-        // cannot help since catalogPrice would be null.
-        const regularRaw: string = match.price?.amount ?? "";
-        const currentRaw: string = match.price?.current?.amount ?? "";
-        const regularAmount = parseFloat(regularRaw);
-        const currentAmount = parseFloat(currentRaw);
-        let price: number | null =
-          isFinite(regularAmount) && regularAmount >= 0 ? regularAmount : null;
-        if (isFinite(currentAmount) && currentAmount >= 0) {
-          price = price !== null ? Math.min(price, currentAmount) : currentAmount;
-        }
-
-        // Track the lowest household-capped deal unit cap seen across all promotions.
-        // buildStorePrice will use this (together with the bulk-catalog shelf price)
-        // to compute the correct blended total for quantities that exceed the cap.
-        let maxDealUnits: number | undefined = undefined;
-
-        // Check promotions for deals. Two formats handled:
-        //   "N för X kr"  — multi-buy stammis/campaigns ("2 för 135 kr")
-        //   "X kr/st"     — single-unit named campaigns ("20 kr/st", "54,90 kr/st")
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        for (const promo of (match.promotions ?? []) as any[]) {
-          const desc: string = promo.description ?? "";
-          const requiredQty: number = promo.requiredProductQuantity ?? 0;
-
-          // "N för X kr" — only apply when cart quantity meets the group threshold
-          if (requiredQty > 0 && job.quantity >= requiredQty) {
-            const m = desc.match(/\d+\s+f\u00f6r\s+([\d,.]+)\s*kr/i);
-            if (m) {
-              const totalForGroup = parseFloat(m[1].replace(",", "."));
-              if (isFinite(totalForGroup) && totalForGroup > 0) {
-                const dealPerUnit = totalForGroup / requiredQty;
-                if (price === null || dealPerUnit < price) price = dealPerUnit;
-
-                // Detect "Max N erbj/hushåll" household cap in the description.
-                // ICA embeds this only as text — there is no dedicated numeric field.
-                // Example: "2 för 23 kr -- Max 1 erbj/hushåll"
-                const capMatch = desc.match(/max\s+(\d+)\s+erbj/i);
-                if (capMatch) {
-                  const maxActivations = parseInt(capMatch[1], 10);
-                  if (maxActivations > 0) {
-                    const capUnits = requiredQty * maxActivations;
-                    // Keep the tightest cap if multiple promos apply
-                    if (maxDealUnits === undefined || capUnits < maxDealUnits) {
-                      maxDealUnits = capUnits;
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // "X kr/st" — single-unit named campaign, always applicable
-          const mPerUnit = desc.match(/([\d,.]+)\s*kr\s*\/\s*st/i);
-          if (mPerUnit) {
-            const unitPrice = parseFloat(mPerUnit[1].replace(",", "."));
-            if (isFinite(unitPrice) && unitPrice > 0 && (price === null || unitPrice < price)) {
-              price = unitPrice;
-            }
-          }
-        }
-
-        results[i] = {
-          storeId: job.storeId,
-          retailerProductId: job.retailerProductId,
-          price,
-          available: match.available === true && price !== null,
-          // Only set when the quantity actually exceeds the household cap —
-          // buildStorePrice uses this to compute the correct blended total.
-          ...(maxDealUnits !== undefined && job.quantity > maxDealUnits
-            ? { maxDealUnits }
-            : {}),
-          status: results[i].status,
-          matched: true,
-          at: results[i].at,
-        };
-      } catch {
-        /* nätverksfel: lämna { price: null, available: false }; status förblir 0 om
-           fetch kastade (status sätts först efter ett svar) */
-      }
-    }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(MAX_CONCURRENT, jobs.length) }, worker)
-  );
-  return results;
-}
 
 async function findIcaTabId(): Promise<number | null> {
   try {
@@ -465,122 +289,42 @@ async function applyCartInMainWorld(
   }
 }
 
-/**
- * Self-contained: reads name + retailerProductId for given productIds.
- *
- * Checks three Redux state paths in priority order:
- *   1. data.products.productEntities — ICA's SPA loads all cart-item product
- *      data here on init; covers most products.
- *   2. data.basket.items (+ common aliases) — the active cart in Redux state;
- *      contains retailerProductId for items not yet in productEntities
- *      (e.g. newly added items, non-standard catalog products).
- *   3. Fallback: returns null for both fields (will show as unavailable).
- */
-async function readProductEntitiesInMainWorld(
-  productIds: string[],
-  storeIdForSearch: string
-): Promise<{
-  entries: Array<{ productId: string; retailerProductId: string | null; name: string | null }>;
-  /** Rå anropslogg för fallback-sökningarna (klassificeras i service workern) */
-  calls: Array<{ kind: "entity_lookup"; status: number; at: number }>;
-}> {
-  const calls: Array<{ kind: "entity_lookup"; status: number; at: number }> = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const state = (window as any).__INITIAL_STATE__;
-
-  // Path 1: productEntities (keyed by productId) — try several known Redux shapes
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const entities: Record<string, any> = Object.assign(
-    {},
-    state?.data?.products?.productEntities,
-    state?.data?.products?.entities,
-    state?.data?.productEntities,
-    state?.productEntities
-  );
-
-  // Path 2: basket items — try several known Redux state shapes
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const basketItems: any[] =
-    state?.data?.basket?.items ??
-    state?.data?.cart?.items ??
-    state?.basket?.items ??
-    state?.cart?.items ??
-    [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const basketMap = new Map<string, any>();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  for (const bi of basketItems as any[]) {
-    const pid = bi.productId ?? bi.id;
-    if (pid) basketMap.set(pid, bi);
-  }
-
-  const results = productIds.map((id) => {
-    const entity = entities[id];
-    const bi = basketMap.get(id);
-    // Try several nested sub-objects basket items can use for product details
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const nested: any = bi?.product ?? bi?.productDetails ?? bi?.catalogItem ?? null;
-    const retailerProductId =
-      entity?.retailerProductId ??
-      bi?.retailerProductId ??
-      nested?.retailerProductId ??
-      null;
-    const name =
-      entity?.name ??
-      bi?.name ??
-      nested?.name ??
-      bi?.title ??
-      null;
-    return { productId: id, retailerProductId, name };
-  });
-
-  // Fallback: for items still without retailerProductId, search the current
-  // store's v6 API using the productId as query. UUID-format productIds may not
-  // be indexed, but article-number-format IDs sometimes are. Safe to try.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const unresolved = results.filter((r: any) => !r.retailerProductId);
-  if (unresolved.length > 0 && storeIdForSearch) {
-    await Promise.all(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      unresolved.map(async (r: any) => {
-        const at = Date.now();
-        let status = 0; // 0 = inget giltigt svar
-        try {
-          const url =
-            `/stores/${storeIdForSearch}/api/webproductpagews/v6/product-pages/search` +
-            `?q=${encodeURIComponent(r.productId)}&maxPageSize=5&tag=web`;
-          const resp = await fetch(url, { credentials: "include" });
-          status = resp.status;
-          if (!resp.ok || resp.status === 202) return;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const data: any = await resp.json();
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const products: any[] = (data.productGroups ?? []).flatMap(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (g: any) => g.decoratedProducts ?? g.products ?? []
-          );
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const match = products.find((p: any) => p.productId === r.productId);
-          if (match) {
-            r.retailerProductId = match.retailerProductId ?? null;
-            if (!r.name) r.name = match.name ?? null;
-          }
-        } catch { /* ignore */ } finally {
-          calls.push({ kind: "entity_lookup", status, at });
-        }
-      })
-    );
-  }
-
-  return { entries: results, calls };
-}
-
 // ─── Comparison logic ────────────────────────────────────────────────────────
+
+/** Hur många sökanrop (grupper) som reserveras från budgeten åt gången. */
+const SEARCH_BATCH_GROUPS = 15;
+/** Högsta antal fallback-uppslag för varor utan retailerProductId per körning. */
+const ENTITY_LOOKUP_CAP = 10;
+/** Samtidiga sökningar i sidan (lågt – jämnt tempo i stället för bursts). */
+const SEARCH_MAX_CONCURRENT = 2;
 
 /** Sidoeffekter på rapporten som runComparison fyller på (läses i handlern). */
 interface ComparisonDiagnostics {
-  /** Butiker där båda sortimentsanropen misslyckades */
+  /** Butiker där båda sortimentsanropen misslyckades (de utesluts ur jämförelsen) */
   failedCatalogueStores: number;
+  /** Butiker som jämfördes, av hur många som fanns */
+  storesCompared: number;
+  storesAvailable: number;
+  /** Varusökningen hoppades över (ingen ICA-flik öppen) */
+  searchSkipped: boolean;
+  /** Tidpunkt då budgeten pausade körningen (spärr), annars null */
+  pausedUntil: number | null;
+  /** Antal VAROR där sökningen svarade 200 utan träff (saknas på riktigt) */
+  noMatchItems: number;
+  /** Totalt antal unika varor som tag=lihp tillförde (avgör om det anropet behövs) */
+  lihpAdded: number;
+}
+
+function newDiagnostics(): ComparisonDiagnostics {
+  return {
+    failedCatalogueStores: 0,
+    storesCompared: 0,
+    storesAvailable: 0,
+    searchSkipped: false,
+    pausedUntil: null,
+    noMatchItems: 0,
+    lihpAdded: 0,
+  };
 }
 
 async function runComparison(
@@ -589,6 +333,33 @@ async function runComparison(
   recorder: CallRecorder,
   diagnostics: ComparisonDiagnostics
 ): Promise<ComparisonResult> {
+  // Alla anrop loggas (recorder) och går via den gemensamma budgeten.
+  const ctx: ApiContext = { recorder, budget };
+
+  // Ett sortiment hämtas högst en gång per körning: källbutiken behövs både för att
+  // fylla i varunamn i korgen och som en av butikerna som jämförs.
+  const catalogueMemo = new Map<string, Promise<StoreCatalogue>>();
+  const getCatalogue = (id: string): Promise<StoreCatalogue> => {
+    let p = catalogueMemo.get(id);
+    if (!p) {
+      p = fetchStoreCatalogue(id, ctx);
+      catalogueMemo.set(id, p);
+    }
+    return p;
+  };
+
+  /** Loggar råa anrop från injicerade skript och rapporterar dem till budgeten. */
+  const ingest = async (
+    calls: Array<RawCall & { retryAfterRaw?: string }>
+  ): Promise<void> => {
+    for (const c of calls) {
+      const retryAfterSec = parseRetryAfter(c.retryAfterRaw);
+      const { retryAfterRaw: _raw, ...rest } = c;
+      recorder.record({ ...rest, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) });
+      await budget.report(c.status, retryAfterSec);
+    }
+  };
+
   await persistComparisonProgress({
     status: "running",
     step: "cart",
@@ -597,7 +368,9 @@ async function runComparison(
     detail: "Hämtar varukorg…",
   });
 
-  const cartItems = await fetchActiveCart(storeId, recorder);
+  const cartItems = await fetchActiveCart(storeId, ctx, {
+    loadCatalogue: async (id) => (await getCatalogue(id)).products,
+  });
   if (!cartItems.length) {
     throw new Error("EMPTY_CART");
   }
@@ -613,29 +386,49 @@ async function runComparison(
       .filter((i) => !i.retailerProductId)
       .map((i) => i.productId);
     if (unenrichedIds.length > 0) {
+      // Reservera platser i budgeten innan något skickas; en paus hoppar över steget.
+      let reserved = 0;
       try {
-        const injected = await chrome.scripting.executeScript({
-          target: { tabId: icaTabId },
-          world: "MAIN",
-          func: readProductEntitiesInMainWorld,
-          args: [unenrichedIds, storeId],
-        });
-        type EntityEntry = { productId: string; retailerProductId: string | null; name: string | null };
-        const entityResult = injected[0]?.result as
-          | { entries: EntityEntry[]; calls: RawCall[] }
-          | undefined;
-        recorder.recordAll(entityResult?.calls ?? []);
-        for (const e of entityResult?.entries ?? []) {
-          const item = cartItems.find((i) => i.productId === e.productId);
-          if (item) {
-            // Update retailerProductId and name independently — a product may
-            // have a known name but still lack retailerProductId (or vice versa).
-            if (e.retailerProductId) item.retailerProductId = e.retailerProductId;
-            if (!item.name && e.name) item.name = e.name;
+        reserved = await budget.acquireMany(
+          "entity_lookup",
+          Math.min(unenrichedIds.length, ENTITY_LOOKUP_CAP)
+        );
+      } catch (e) {
+        if (!(e instanceof BudgetPausedError)) throw e;
+        diagnostics.pausedUntil = e.until;
+      }
+      if (reserved > 0) {
+        try {
+          const injected = await chrome.scripting.executeScript({
+            target: { tabId: icaTabId },
+            world: "MAIN",
+            func: readProductEntitiesInMainWorld,
+            args: [
+              unenrichedIds,
+              storeId,
+              { maxSearches: reserved, minGapMs: DEFAULT_BUDGET_CONFIG.minGapMs },
+            ],
+          });
+          type EntityEntry = { productId: string; retailerProductId: string | null; name: string | null };
+          const entityResult = injected[0]?.result as
+            | { entries: EntityEntry[]; calls: Array<RawCall & { retryAfterRaw?: string }> }
+            | undefined;
+          const calls = entityResult?.calls ?? [];
+          await budget.settle(reserved, calls.length); // lämna tillbaka oanvända platser
+          await ingest(calls);
+          for (const e of entityResult?.entries ?? []) {
+            const item = cartItems.find((i) => i.productId === e.productId);
+            if (item) {
+              // Update retailerProductId and name independently — a product may
+              // have a known name but still lack retailerProductId (or vice versa).
+              if (e.retailerProductId) item.retailerProductId = e.retailerProductId;
+              if (!item.name && e.name) item.name = e.name;
+            }
           }
+        } catch {
+          // best-effort — items without retailerProductId fall back to "saknas"
+          await budget.settle(reserved, 0).catch(() => undefined);
         }
-      } catch {
-        // best-effort — items without retailerProductId fall back to "saknas"
       }
     }
   }
@@ -658,17 +451,24 @@ async function runComparison(
     detail: "Hämtar butiker för ditt postnummer…",
   });
 
-  const stores = await fetchStoresForZip(zipCode, recorder);
-  if (!stores.length) {
+  const allStores = await fetchStoresForZip(zipCode, ctx);
+  if (!allStores.length) {
     throw new Error("NO_STORES");
   }
+
+  // Tillfällig begränsning tills användaren kan välja butiker själv: hemmabutiken
+  // plus ett fåtal till. Kostnaden växer med antalet butiker (2 + varor anrop var).
+  const selection = selectStores(allStores, storeId, MAX_STORES_PER_RUN);
+  const stores = selection.selected;
+  diagnostics.storesAvailable = allStores.length;
+  diagnostics.storesCompared = stores.length;
 
   await persistComparisonProgress({
     status: "running",
     step: "stores_list",
     current: 1,
     total: 1,
-    detail: `${stores.length} butiker med hemleverans`,
+    detail: `${stores.length} av ${allStores.length} butiker valda`,
   });
 
   const n = stores.length;
@@ -680,14 +480,13 @@ async function runComparison(
     detail: "Hämtar sortiment från varje butik…",
   });
 
-  // Parallel bulk-fetch for all stores
+  // Sortiment för varje vald butik. Anropen går via budgeten, som sprider ut dem.
   let bulkCompleted = 0;
+  type BulkEntry = { store: (typeof stores)[number]; products: Product[] };
   const bulkSettled = await Promise.allSettled(
-    stores.map(async (store) => {
-      const { products, failedCalls } = await fetchStoreCatalogue(store.accountId, recorder);
-      // Båda anropen misslyckades → butiken ser ut att sakna allt (och genererar
-      // dessutom en sökning per vara). Räkna den så att popupen kan varna.
-      if (failedCalls === 2) diagnostics.failedCatalogueStores += 1;
+    stores.map(async (store): Promise<BulkEntry | null> => {
+      const { products, failedCalls, lihpAdded } = await getCatalogue(store.accountId);
+      diagnostics.lihpAdded += lihpAdded;
       bulkCompleted += 1;
       await persistComparisonProgress({
         status: "running",
@@ -696,16 +495,35 @@ async function runComparison(
         total: n,
         detail: "Hämtar priser…",
       });
+      // Båda anropen misslyckades: butiken skulle se ut att sakna ALLT och dessutom
+      // generera en sökning per vara (förstärker en spärr). Utesluts i stället.
+      if (failedCalls === 2) {
+        diagnostics.failedCatalogueStores += 1;
+        return null;
+      }
       return { store, products };
     })
   );
 
-  type BulkEntry = { store: (typeof stores)[number]; products: Product[] };
+  for (const r of bulkSettled) {
+    // Budgeten pausade (spärr) medan sortimentet hämtades – skilj det från vanliga fel.
+    if (r.status === "rejected" && r.reason instanceof BudgetPausedError) {
+      diagnostics.pausedUntil = r.reason.until;
+    }
+  }
+
   const storeBulkData: BulkEntry[] = bulkSettled
-    .filter((r): r is PromiseFulfilledResult<BulkEntry> => r.status === "fulfilled")
-    .map((r) => r.value);
+    .filter((r): r is PromiseFulfilledResult<BulkEntry | null> => r.status === "fulfilled")
+    .map((r) => r.value)
+    .filter((v): v is BulkEntry => v !== null);
 
   if (!storeBulkData.length) {
+    // Säg som det är när orsaken är en spärr, i stället för ett allmänt datafel.
+    const blocked = recorder.records().find((r) => r.outcome === "blocked");
+    if (blocked) throw new Error(`BLOCKED_HTTP_${blocked.status}`);
+    if (diagnostics.pausedUntil !== null) {
+      throw new BudgetPausedError(diagnostics.pausedUntil, "blocked");
+    }
     throw new Error("NO_STORE_DATA");
   }
 
@@ -719,8 +537,7 @@ async function runComparison(
   //      regular shelf price for non-featured campaign variants (e.g. Yoghurt
   //      Skogsbär when only Jordgubb is the "featured" campaign product).
   // Deduplicate per (storeId, retailerProductId) to avoid double lookups.
-  type IframeJob = { storeId: string; productName: string; retailerProductId: string; quantity: number };
-  const iframeJobs: IframeJob[] = [];
+  const iframeJobs: SearchJob[] = [];
   const addedIframeKeys = new Set<string>();
   for (const { store, products } of storeBulkData) {
     const bulkRids = new Set(
@@ -759,76 +576,120 @@ async function runComparison(
             productName: item.name,
             retailerProductId: item.retailerProductId,
             quantity: item.quantity,
+            // Dyraste varorna först om budgeten tar slut mitt i
+            value: (item.currentPrice ?? 0) * item.quantity,
           });
         }
       }
     }
   }
 
-  // Iframe lookups: run in batches so the popup can show live progress.
-  //
-  // Strategy:
-  //   1. Pre-interleave ALL jobs globally: [s1i1, s2i1, …, sNi1, s1i2, …]
-  //      This guarantees each store gets at most 1 active iframe at a time,
-  //      even when batches are processed sequentially.
-  //   2. Slice into batches of ≈ one "round" (one job per store).
-  //      After each batch we update the progress counter in session storage
-  //      so the popup re-renders with the current count.
-  type IframeResult = {
-    storeId: string;
-    retailerProductId: string;
-    price: number | null;
-    available: boolean;
-    maxDealUnits?: number;
-    status: number;
-    matched: boolean;
-    at: number;
-  };
+  // Varusökningar mot v6-API:t. Varor i samma butik med samma sökfras delar ett
+  // anrop (groupSearchJobs). Anropen skickas i små batchar: före varje batch
+  // reserverar vi platser i budgeten, och efter första spärren stannar vi.
+  // Varor som inte hunnit kontrolleras får lookup "not_checked" (visas som
+  // "Ej kontrollerad" – inte som "saknas").
   const iframeByStore = new Map<
     string,
     Map<string, { price: number | null; available: boolean; maxDealUnits?: number; lookup: LookupStatus }>
   >();
 
+  if (iframeJobs.length > 0 && icaTabId === null) {
+    // Utan öppen ICA-flik kan sökningen inte köras – säg det i stället för att tiga.
+    diagnostics.searchSkipped = true;
+  }
+
   if (iframeJobs.length > 0 && icaTabId !== null) {
-    // The search-API lookup handles its own concurrency (30 parallel fetch calls).
-    // One executeScript call is enough — no external batching needed.
+    const groups: SearchGroup[] = groupSearchJobs(iframeJobs);
+    const runOptions: SearchRunOptions = {
+      maxConcurrent: SEARCH_MAX_CONCURRENT,
+      minGapMs: DEFAULT_BUDGET_CONFIG.minGapMs,
+    };
+    const progressDetail = `Söker kampanjpriser (${groups.length} anrop)…`;
     await persistComparisonProgress({
       status: "running",
       step: "iframe_fallback",
       current: 0,
-      total: iframeJobs.length,
-      detail: `Söker kampanjpriser för ${iframeJobs.length} varor/butiker…`,
+      total: groups.length,
+      detail: progressDetail,
     });
-    try {
-      const injected = await chrome.scripting.executeScript({
-        target: { tabId: icaTabId },
-        world: "MAIN",
-        func: iframeLookupInMainWorld,
-        args: [iframeJobs],
-      });
-      for (const r of (injected[0]?.result ?? []) as IframeResult[]) {
+
+    let done = 0;
+    while (done < groups.length) {
+      let reserved: number;
+      try {
+        reserved = await budget.acquireMany(
+          "search",
+          Math.min(SEARCH_BATCH_GROUPS, groups.length - done)
+        );
+      } catch (e) {
+        if (!(e instanceof BudgetPausedError)) throw e;
+        diagnostics.pausedUntil = e.until; // spärr eller paus: resten blir "ej kontrollerade"
+        break;
+      }
+      const batch = groups.slice(done, done + reserved);
+
+      let results: SearchItemResult[] = [];
+      try {
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: icaTabId },
+          world: "MAIN",
+          func: iframeLookupInMainWorld,
+          args: [batch, runOptions],
+        });
+        results = (injected[0]?.result ?? []) as SearchItemResult[];
+      } catch {
+        /* sökningen misslyckades – fortsätt med enbart sortimentsdata */
+      }
+
+      // Lämna tillbaka platser som reserverades men inte användes (t.ex. efter spärr).
+      const made = results.filter((r) => !r.sharedCall && r.at > 0).length;
+      await budget.settle(reserved, made);
+
+      let blockedInBatch = false;
+      for (const r of results) {
+        if (r.at === 0) continue; // aldrig påbörjad (avbruten efter spärr)
+        const retryAfterSec = parseRetryAfter(r.retryAfterRaw);
+        const raw: RawCall = {
+          kind: "search",
+          status: r.status,
+          at: r.at,
+          matched: r.matched,
+          ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+          ...(r.waf ? { waf: r.waf } : {}),
+        };
+        // Bara den som "äger" anropet loggas och rapporteras – delade varor är samma anrop.
+        if (!r.sharedCall) {
+          recorder.record(raw);
+          await budget.report(r.status, retryAfterSec);
+        }
+        const lookup = lookupStatusFor(raw);
+        if (lookup === "no_match") diagnostics.noMatchItems += 1;
+        if (lookup === "blocked") blockedInBatch = true;
         if (!iframeByStore.has(r.storeId)) iframeByStore.set(r.storeId, new Map());
-        // at === 0: jobbet hann aldrig starta ett anrop → ingen post, ingen uppslagning
-        if (r.at === 0) continue;
-        const raw: RawCall = { kind: "search", status: r.status, at: r.at, matched: r.matched };
-        recorder.record(raw);
         iframeByStore.get(r.storeId)!.set(r.retailerProductId, {
           price: r.price,
           available: r.available,
-          lookup: lookupStatusFor(raw),
+          lookup,
           ...(r.maxDealUnits !== undefined ? { maxDealUnits: r.maxDealUnits } : {}),
         });
       }
-    } catch {
-      /* search step failed — continue with bulk-only results */
+
+      done += batch.length;
+      await persistComparisonProgress({
+        status: "running",
+        step: "iframe_fallback",
+        current: done,
+        total: groups.length,
+        detail: progressDetail,
+      });
+
+      if (blockedInBatch) {
+        diagnostics.pausedUntil = (await budget.snapshot()).blockedUntil;
+        break;
+      }
+      if (results.length === 0) break; // injektionen gav inget – försök inte i evighet
     }
-    await persistComparisonProgress({
-      status: "running",
-      step: "iframe_fallback",
-      current: iframeJobs.length,
-      total: iframeJobs.length,
-      detail: `Söker kampanjpriser för ${iframeJobs.length} varor/butiker…`,
-    });
   }
 
   // Build final store prices (bulk + iframe merged via buildStorePrice)
@@ -859,44 +720,137 @@ async function persistComparisonProgress(state: ComparisonProgressState | null) 
   await chrome.storage.session.set({ comparisonProgress: state });
 }
 
-// ─── Anropslogg (persisterad) ────────────────────────────────────────────────
+// ─── Anropsbudget och anropslogg (persisterade) ──────────────────────────────
+
+const CALL_LOG_KEY = "callLog";
+const BUDGET_STATE_KEY = "budgetState";
 
 /**
- * Service workern kan stoppas av Chrome mitt i en körning, så den löpande loggen
- * ligger i chrome.storage.session. Den behövs för att kunna svara på frågan
- * "hur många anrop har vi gjort de senaste 5 minuterna?" – oavsett vilken
- * operation (jämförelse, korgkontroll vid popup-öppning) som gjorde dem.
+ * Sömn som håller service workern vaken: Chrome stoppar den efter ~30 s utan
+ * aktivitet, men ett anrop till ett extension-API återställer tomgångstimern.
+ * Behövs eftersom budgeten kan vänta flera minuter på en ledig plats.
  */
-const CALL_LOG_KEY = "callLog";
-
-/** Lägger till poster i den persisterade loggen och returnerar hela (beskurna) loggen. */
-async function appendCallLog(added: CallRecord[]): Promise<CallRecord[]> {
-  const raw = await chrome.storage.session.get(CALL_LOG_KEY);
-  const previous = (raw[CALL_LOG_KEY] as CallRecord[] | undefined) ?? [];
-  const merged = mergeCallLog(previous, added, Date.now());
-  await chrome.storage.session.set({ [CALL_LOG_KEY]: merged });
-  return merged;
+async function keepAliveSleep(ms: number): Promise<void> {
+  const SLICE_MS = 20_000;
+  let left = ms;
+  while (left > 0) {
+    const slice = Math.min(SLICE_MS, left);
+    await new Promise<void>((resolve) => setTimeout(resolve, slice));
+    left -= slice;
+    if (left > 0) await chrome.storage.local.get(BUDGET_STATE_KEY);
+  }
 }
 
 /**
- * Avslutar en operations loggning: persisterar posterna, bygger rapporten och
- * sparar den för popupen (nyckel "callReport") samt skriver en rad i konsolen.
+ * Gemensam budget för ALLA anrop mot ICA (butikslista, korg, sortiment, sökningar,
+ * korgkontroll). Tillståndet ligger i chrome.storage.local, så en paus efter spärr
+ * gäller även om service workern startas om eller popupen stängs.
+ */
+const budget: CallBudget = createCallBudget({
+  config: DEFAULT_BUDGET_CONFIG,
+  sleep: keepAliveSleep,
+  load: async () =>
+    (await chrome.storage.local.get(BUDGET_STATE_KEY))[BUDGET_STATE_KEY] as
+      | BudgetState
+      | undefined,
+  save: (state) => chrome.storage.local.set({ [BUDGET_STATE_KEY]: state }),
+});
+
+/**
+ * Loggen ligger i chrome.storage.local (överlever omstart av tillägget/Chrome) och
+ * skrivs löpande, så beviset finns kvar även om en körning avbryts av en spärr.
+ * Skrivningarna köas så att två samtidiga operationer inte skriver över varandra.
+ */
+let logChain: Promise<unknown> = Promise.resolve();
+
+function appendCallLog(added: CallRecord[]): Promise<CallRecord[]> {
+  const run = logChain.then(async () => {
+    const raw = await chrome.storage.local.get(CALL_LOG_KEY);
+    const previous = (raw[CALL_LOG_KEY] as CallRecord[] | undefined) ?? [];
+    const merged = mergeCallLog(previous, added, Date.now());
+    await chrome.storage.local.set({ [CALL_LOG_KEY]: merged });
+    return merged;
+  });
+  logChain = run.catch(() => undefined);
+  return run;
+}
+
+async function readCallLog(): Promise<CallRecord[]> {
+  await logChain.catch(() => undefined);
+  return ((await chrome.storage.local.get(CALL_LOG_KEY))[CALL_LOG_KEY] as CallRecord[] | undefined) ?? [];
+}
+
+/** Recorder som sparar nya poster löpande (ca en gång per sekund). */
+interface PersistingRecorder extends CallRecorder {
+  /** Sparar allt som ännu inte sparats och väntar tills det är klart. */
+  flush(): Promise<void>;
+}
+
+function createPersistingRecorder(): PersistingRecorder {
+  const inner = createCallRecorder();
+  let flushed = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let chain: Promise<void> = Promise.resolve();
+
+  const flush = (): Promise<void> => {
+    chain = chain.then(async () => {
+      const all = inner.records();
+      const fresh = all.slice(flushed);
+      if (fresh.length === 0) return;
+      flushed = all.length;
+      await appendCallLog(fresh);
+    });
+    return chain;
+  };
+  const schedule = () => {
+    if (timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void flush();
+    }, 1000);
+  };
+
+  return {
+    record: (call) => {
+      inner.record(call);
+      schedule();
+    },
+    recordAll: (calls) => {
+      inner.recordAll(calls);
+      schedule();
+    },
+    records: inner.records,
+    flush,
+  };
+}
+
+/**
+ * Avslutar en operations loggning: sparar kvarvarande poster, bygger rapporten och
+ * sparar den för popupen (nyckel "callReport" i session) samt skriver en rad i konsolen.
  */
 async function finalizeCallReport(
-  recorder: CallRecorder,
+  recorder: PersistingRecorder,
   diagnostics: ComparisonDiagnostics
 ): Promise<CallReport> {
+  await recorder.flush();
   const records = recorder.records();
-  const fullLog = await appendCallLog(records);
+  const fullLog = await readCallLog();
   const now = Date.now();
   const report = buildCallReport(records, {
     failedCatalogueStores: diagnostics.failedCatalogueStores,
+    storesCompared: diagnostics.storesCompared,
+    storesAvailable: diagnostics.storesAvailable,
+    searchSkipped: diagnostics.searchSkipped,
+    pausedUntil: diagnostics.pausedUntil,
+    noMatchItems: diagnostics.noMatchItems,
     callsLast5Min: countInWindow(fullLog, now),
     windowLog: fullLog,
     now,
   });
   await chrome.storage.session.set({ callReport: report });
-  console.info("[ICA-anrop]", report);
+  console.info("[ICA-anrop]", report, {
+    lihpAddedUniqueProducts: diagnostics.lihpAdded,
+  });
   return report;
 }
 
@@ -996,9 +950,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       // Korgkontrollen körs varje gång popupen visar ett resultat och räknas mot
       // anropsgränsen – logga den, och tolka ett fel som "osäkert" i stället för
       // att lämna popupen utan svar.
-      const recorder = createCallRecorder();
+      const recorder = createPersistingRecorder();
       try {
-        const cartItems = await fetchActiveCart(storeId, recorder);
+        // enrich: false → bara korgen (1 anrop). Fingeravtrycket använder bara
+        // productId + antal, så de 2 sortimentsanropen för namn behövs inte.
+        const cartItems = await fetchActiveCart(storeId, { recorder, budget }, { enrich: false });
         const fp = fingerprintFromCartItems(cartItems);
         sendResponse({
           stale: fp !== cache.cartFingerprint,
@@ -1008,7 +964,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } catch {
         sendResponse({ stale: false, hasCache: true, uncertain: true });
       } finally {
-        await appendCallLog(recorder.records());
+        await recorder.flush();
       }
       return;
     }
@@ -1114,8 +1070,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       // Ett recorder-objekt per körning: alla anrop loggas, även när körningen
       // misslyckas (då är rapporten extra viktig – t.ex. vid spärr).
-      const recorder = createCallRecorder();
-      const diagnostics: ComparisonDiagnostics = { failedCatalogueStores: 0 };
+      const recorder = createPersistingRecorder();
+      const diagnostics = newDiagnostics();
       try {
         const result = await runComparison(storeId, zipCode, recorder, diagnostics);
         await saveComparisonCache({

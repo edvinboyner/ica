@@ -5,6 +5,7 @@ import {
   createCallRecorder,
   findFirstBlock,
   lookupStatusFor,
+  parseRetryAfter,
   type CallRecord,
   type RawCall,
 } from "./callLog";
@@ -89,5 +90,23 @@ describe("buildCallReport", () => {
     const r = createCallRecorder();
     r.record({ kind: "cart", status: 429, at: 5 });
     expect(r.records()[0].outcome).toBe("blocked");
+  });
+});
+
+describe("parseRetryAfter", () => {
+  it("tolkar sekunder", () => {
+    expect(parseRetryAfter("120")).toBe(120);
+    expect(parseRetryAfter(" 30 ")).toBe(30);
+  });
+  it("tolkar ett HTTP-datum relativt nu", () => {
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    expect(parseRetryAfter("Thu, 17 Dec 2026 12:02:00 GMT", now)).toBe(120);
+  });
+  it("ger 0 för ett datum som redan passerat", () => {
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    expect(parseRetryAfter("Thu, 17 Dec 2026 11:00:00 GMT", now)).toBe(0);
+  });
+  it.each([null, undefined, "", "snart"])("ger undefined för %s", (v) => {
+    expect(parseRetryAfter(v as string | null | undefined)).toBeUndefined();
   });
 });
