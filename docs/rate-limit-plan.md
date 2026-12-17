@@ -1,0 +1,192 @@
+# Plan: färre ICA-anrop och hantering av spärr
+
+Status 2026-12-17: **steg 1–2 klara, steg 3 (design) skriven men ej byggd.**
+Nästa steg är att testa den *nuvarande* lösningen i en riktig Chrome (se
+"Testprotokoll") och först därefter avgöra vad som ska byggas.
+
+## Bakgrund och hypotes
+
+Hypotes (OBEKRÄFTAD): ICA har infört en gräns på runt 80 API-anrop per 5 minuter.
+Oavsett om den stämmer gör tillägget onödigt många anrop och sväljer fel tyst, så
+en spärr kan se ut som att varor saknas.
+
+Regler för arbetet:
+- Försök inte kringgå ICA:s spärr (inga proxys, IP-byten eller förfalskade tokens).
+  Målet är färre anrop.
+- Skicka inte massanrop för att hitta gränsen. Testa logik med mockade svar.
+- Kör inte apply-quantity (ändrar den riktiga varukorgen) utan att fråga först.
+- Användarvillkoren om automatiserad åtkomst är **inte lästa** (ICA:s domäner var
+  blockerade i sessionens nätverk). Lös innan tillägget marknadsförs.
+
+## Steg 1 – anropsräkning (verifierad mot koden)
+
+S = antal butiker med hemleverans i postnumret, N = antal varor i korgen.
+
+```
+min = 4 + 2·S
+max = 4 + 2·S + N + S·N
+```
+
+| Del | Anrop | Källa |
+|---|---|---|
+| Butikslista | 1 | `icaClient.ts` fetchStoresForZip |
+| Korg + sortiment för källbutiken | 1 + 2 | `fetchActiveCart` |
+| Sortiment per butik (tag=web, tag=lihp) | 2·S | `fetchStoreCatalogue` |
+| Fallback-sökning för varor utan ID | U ≤ N | `readProductEntitiesInMainWorld` |
+| v6-sökning per (butik, vara) | J ≤ S·N | `iframeLookupInMainWorld`, 30 samtidiga |
+
+S = 64: minst 132 anrop. N = 10 / 20 / 30: upp till 782 / 1 432 / 2 082.
+Popupen gör dessutom 3 anrop (korg + 2 sortiment) varje gång ett resultat visas
+(`CHECK_CART_FINGERPRINT`), trots att fingeravtrycket bara behöver korgen.
+`hasMemberDiscount` blir `true` för varje vara med quantity > 1, och katalogen
+innehåller bara ~309 varor, så J ligger troligen nära S·N (slutsats, ej mätt).
+
+Tysta fel före steg 2: `.catch(() => null)` i sortimentshämtningen,
+`if (!resp.ok) continue` i sökningen, 202 → `json()`-fel som fångades, 403 visades
+som "inte inloggad". En butik där båda sortimentsanropen misslyckades blev en
+tom butik, vilket genererade N extra sökningar (positiv återkoppling vid spärr).
+
+## Steg 2 – byggt (commit 670aa13, ebf4fbf)
+
+- `src/api/callLog.ts`: klassificering (429/403/202 = spärrad, 401 = ej inloggad,
+  404, fel), `CallRecorder`, `CallReport`, persisterad logg, `findFirstBlock`.
+- Alla anrop loggas; injicerade sökningar returnerar rå status/matched/at.
+- Popup: `CallReportPanel` + per-vara-status (Spärrad / Fel vid hämtning / Ej
+  kontrollerad skiljs från Saknas).
+- Rapporten innehåller bl.a. `total`, `byStatus`, `blocked`, `noMatch`,
+  `failedCatalogueStores`, `peakIn5Min`, `callsLast5Min` och `firstBlock`
+  (statuskod + antal anrop före första spärren + anrop senaste 5 min).
+- Beteendeändringar: 403/429/202 ger `BLOCKED_HTTP_<status>` (förut
+  NOT_LOGGED_IN resp. json()-fel); korgkontrollen svarar "osäker" vid fel.
+
+## Testprotokoll – nuvarande lösning i riktig Chrome
+
+Syfte: avgöra om tillägget fungerar som det är, och om spärren/gränsen finns.
+Testet är passivt: det är en vanlig jämförelse, loggningen lägger inga anrop.
+
+Förutsättningar
+- Inloggad på handlaprivatkund.ica.se, en ICA-flik öppen (utan den hoppas
+  sökningarna över och varor ser ut att saknas).
+- En realistisk varukorg, notera N. Notera S (antal butiker som popupen visar).
+- Lättare test utan kodändring: ett postnummer med få hemleveransbutiker ger
+  lägre S och därmed färre anrop.
+
+Genomförande
+1. `git pull`, `npm run build` (eller använd committad `dist/`). Ladda om
+   tillägget i `chrome://extensions` (det finns nu en `dist/chunks/`-mapp).
+2. Öppna tilläggets service worker-konsol (chrome://extensions → "service worker").
+3. Vänta minst 5 minuter utan annan ICA-aktivitet (ren mätning).
+4. Klicka **Jämför priser en gång**. Klicka inte "Uppdatera" och öppna inte andra
+   ICA-sidor under körningen. Nuvarande bygge har ingen paus vid spärr.
+5. Notera från popupens "Anropslogg" / konsolraden `[ICA-anrop]`:
+   total, statuskoder, spärrade, firstBlock, peakIn5Min, failedCatalogueStores,
+   noMatch, hur lång tid körningen tog, S och N, och om resultatet ser rimligt ut.
+6. Bevis att spara: i service worker-konsolen
+   `chrome.storage.session.get(['callReport','callLog']).then(r => console.log(JSON.stringify(r)))`
+7. Kom spärr: stoppa, vänta minst 10–15 minuter, kör sedan högst en gång till
+   för att se om det upprepas.
+8. Ändra inte din riktiga korg i det här testet. "Öppna billigaste varukorg"
+   (apply-quantity) är otestat och körs bara efter uttryckligt OK.
+
+Tolkning
+
+| Utfall | Slutsats | Konsekvens för planen |
+|---|---|---|
+| Inga spärrar trots > 80 anrop på 5 min | Gränsen på 80 stöds inte (åtminstone inte här) | Behåll loggning, snabba vinster och en enkel spärrbrytare; skjut upp butiksval/cache |
+| Spärr (429) efter ca N anrop | Gräns finns; N ger budgeten (≈ 0,8·N) | Bygg hela planen med den budgeten |
+| 403 direkt/tidigt | Troligen utloggad eller WAF, inte antalsgräns | Undersök inloggning/session först |
+| 202 | Utmaning/väntesvar | Behandla som spärr; undersök vad svaret innehåller |
+| `failedCatalogueStores` > 0 utan spärr | Nätverks-/serverfel, inte gräns | Retry med backoff, ingen budget |
+| Många `noMatch`, inga spärrar | Sökfrasen träffar inte (matchningslogik) | Fixa sökningen, inte anropsvolymen |
+| Status 0 ("inget svar") | Nätverksfel eller oläsbart svar | Granska konsolen |
+
+## Steg 3 – designförslag (ej byggt)
+
+1. **Snabba vinster** (ingen ny behörighet): korgkontroll = 1 anrop (3 → 1);
+   återanvänd källbutikens sortiment (−2); slå ihop sökningar med samma sökfras i
+   samma butik; skörda alla produkter i söksvaret till cachen; hoppa över butiker
+   där båda sortimentsanropen misslyckades (bryter återkopplingen); samtidighet
+   30 → 2–3 med minsta avstånd; spara hur många unika varor `tag=lihp` tillför.
+2. **Butiksval:** hemmabutik + 5 valda (K = 6), max 10; lista med kryssrutor
+   sparad per postnummer i `chrome.storage.local`; standard = historiskt billigast,
+   annars rangordning efter butikstyp (heuristik, ej mätt); "Kolla fler" lägger
+   till 3 åt gången inom budgeten.
+3. **Prischache:** rådata per (butik, retailerProductId) i `chrome.storage.local`,
+   priset räknas ut efter cachen. TTL: priser 12 h, butikslista 7 dygn, "ingen
+   träff" 24 h, spärr/fel cachas aldrig; gamla poster (≤ 48 h) får användas när
+   budgeten är slut, märkta. Tak 5 000 poster. Prisberäkningen flyttas från MAIN
+   world till service-workern (testbar, cachebar) efter karakteriseringstester.
+   Uppdatera `docs/privacy-policy.html` och `docs/store-listing.md`.
+4. **Gemensam anropsbudget med paus:**
+
+```ts
+// src/api/callBudget.ts – ren logik, klocka och lagring injiceras (testbart)
+type CircuitState = "closed" | "open" | "half_open";
+
+interface BudgetConfig {
+  limit: number;      // anrop per fönster, standard 60 (under misstänkta 80)
+  windowMs: number;   // 5 min
+  minGapMs: number;   // minsta avstånd mellan anrop
+}
+
+interface BudgetState {
+  circuit: CircuitState;
+  blockedUntil: number | null;    // epoch ms, sätts vid spärr
+  consecutiveBlocks: number;      // styr exponentiell väntan
+  observedBlockAt: number[];      // anrop-i-fönstret när en spärr kom
+}
+
+interface CallBudget {
+  /** Väntar tills en plats finns; kastar BudgetPausedError om kretsen är öppen. */
+  acquire(kind: CallKind): Promise<void>;
+  /** Rapportera svar: 429/403/202 öppnar kretsen, 2xx stänger den. */
+  report(status: number, retryAfterSec?: number): void;
+  snapshot(): { used: number; limit: number; blockedUntil: number | null };
+}
+```
+
+   - Alla anrop går via budgeten, även de injicerade sökningarna (små partier
+     med avbrytare efter första spärren).
+   - Vid spärr: vänta enligt `Retry-After`, annars 5/10/20 min (max 30); inga
+     ICA-anrop alls under pausen; därefter ett enda korganrop som test; spärr igen
+     dubblar väntan; `blockedUntil` sparas i storage.
+   - Budgeten sänks till 80 % av lägsta observerade spärrpunkt (passivt, aldrig
+     genom att leta efter gränsen).
+   - Planering före körning: "ca X anrop (Y från cache), ~Z min, budget kvar B/60";
+     jobb tas i fallande pris × antal; allt hamnar direkt i cachen så att en
+     avbruten körning kan återupptas; delresultat visas ("N av M butiker").
+   - Service-workern hålls vaken med ett lagringsanrop var 20:e sekund (max 15 min).
+     Alternativ: behörigheten `alarms` (ger uppdateringsfråga för användare).
+
+Förväntad effekt (N = 20, antagande: de flesta varor behöver sökning):
+kall körning med 6 butiker ≲ 134 anrop (≈ 11 min vid 60/5 min), samma korg igen
+inom 12 h = 1 anrop, en tillagd vara ≈ 7 anrop, popup öppnad = 1 anrop.
+
+## Beslut (ej fattade – väntar på testet)
+
+1. Antal butiker: standard 6 (hemmabutik + 5), max 10. *Rek: 6.*
+2. Budget: 60 anrop per 5 min, anpassas nedåt vid verkliga spärrar. *Rek: 60.*
+3. Kall körning på ~11 min med löpande delresultat, eller K = 3 (~6 min)? *Rek: 6 + delresultat.*
+4. Behörigheten `alarms`: *Rek: nej, håll-vaken-lösning.*
+5. Varor som inte hunnit kontrolleras: får inte göra en butik "billigast", men en
+   uppskattning (hemmabutikens pris, märkt) visas. *Rek: ja.*
+
+## Byggordning
+
+1. Snabba vinster. 2. `callBudget` + spärrbrytare + tester. 3. Pris-härledning som
+ren funktion med karakteriseringstester, sedan `priceCache`. 4. Planerare,
+butiksval och UI. 5. Integritets- och butikstext.
+
+Tester (steg 4 i uppgiften): glidande fönster, spärr och väntan, `Retry-After`,
+exponentiell backoff och test-anrop, att spärrad ≠ saknas, TTL, att en misslyckad
+butik inte skapar fler anrop, persistens av budgetstate.
+
+## Risker och öppna frågor
+
+- Användarvillkoren är olästa. Färre anrop gör inte användningen tillåten.
+- Okänt om gränsen gäller per IP, konto, session eller värd
+  (`handla.ica.se` / `handlaprivatkund.ica.se`); vanlig surfning kan räknas in.
+- Prisberäkningen som flyttas saknar tester i dag – tester skrivs först.
+- apply-quantity och korg-API:ets skrivväg är otestade.
+- `node_modules/` och `dist/` är spårade i git; `npm ci` på en annan plattform
+  ändrar `node_modules` (macOS-binärer). Överväg `.gitignore`.

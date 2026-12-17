@@ -892,6 +892,7 @@ async function finalizeCallReport(
   const report = buildCallReport(records, {
     failedCatalogueStores: diagnostics.failedCatalogueStores,
     callsLast5Min: countInWindow(fullLog, now),
+    windowLog: fullLog,
     now,
   });
   await chrome.storage.session.set({ callReport: report });

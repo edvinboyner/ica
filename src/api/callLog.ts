@@ -168,6 +168,43 @@ export function mergeCallLog(
   return merged.length > maxRecords ? merged.slice(merged.length - maxRecords) : merged;
 }
 
+// ─── Första spärren (passiv mätning av hypotesen "~80 anrop / 5 min") ────────
+
+/** Var i anropsföljden den första spärren kom – bevismaterial för/mot gränsen. */
+export interface FirstBlock {
+  /** Statuskoden på det första spärrade anropet (429, 403 eller 202) */
+  status: number;
+  /** Antal anrop i den här körningen som startat före det spärrade anropet */
+  callsBefore: number;
+  /** Alla anrop (även andra operationer) de 5 minuter före det spärrade anropet */
+  callsInPrev5Min: number;
+}
+
+/**
+ * Hittar första spärrade anropet (efter starttid). Anropen går parallellt, så
+ * `callsBefore` är en ungefärlig siffra – anrop som startade samma millisekund
+ * kan hamna på någondera sidan. Duger för att avgöra om gränsen ligger runt 80.
+ *
+ * @param records   den här körningens poster
+ * @param windowLog hela den persisterade loggen (för 5-minutersräkningen)
+ */
+export function findFirstBlock(
+  records: readonly CallRecord[],
+  windowLog: readonly CallRecord[] = records
+): FirstBlock | null {
+  const sorted = [...records].sort((a, b) => a.at - b.at);
+  const idx = sorted.findIndex((r) => r.outcome === "blocked");
+  if (idx < 0) return null;
+  const hit = sorted[idx];
+  return {
+    status: hit.status,
+    callsBefore: idx,
+    callsInPrev5Min: windowLog.filter(
+      (r) => r.at < hit.at && r.at >= hit.at - RATE_WINDOW_MS
+    ).length,
+  };
+}
+
 // ─── Rapport ─────────────────────────────────────────────────────────────────
 
 /** Sammanfattning som popupen visar efter en jämförelse. */
@@ -188,6 +225,8 @@ export interface CallReport {
   peakIn5Min: number;
   /** Alla anrop de senaste 5 min, inkl. andra operationer (t.ex. korgkontroll) */
   callsLast5Min: number;
+  /** Första spärren i körningen, eller null om ingen spärr kom */
+  firstBlock: FirstBlock | null;
   startedAt: number;
   finishedAt: number;
 }
@@ -196,6 +235,8 @@ export interface ReportOptions {
   failedCatalogueStores?: number;
   /** Antal anrop senaste 5 min enligt den persisterade loggen */
   callsLast5Min?: number;
+  /** Hela den persisterade loggen, för 5-minutersräkningen vid första spärren */
+  windowLog?: readonly CallRecord[];
   now?: number;
 }
 
@@ -233,6 +274,7 @@ export function buildCallReport(
     failedCatalogueStores: options.failedCatalogueStores ?? 0,
     peakIn5Min: peakInWindow(records),
     callsLast5Min: options.callsLast5Min ?? countInWindow(records, now),
+    firstBlock: findFirstBlock(records, options.windowLog ?? records),
     startedAt: times.length ? Math.min(...times) : now,
     finishedAt: now,
   };

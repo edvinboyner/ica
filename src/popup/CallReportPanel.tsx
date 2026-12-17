@@ -45,6 +45,14 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
             &quot;saknas&quot;. Priserna kan vara ofullständiga. Vänta några minuter innan du
             kör om. (403 kan också betyda att du blivit utloggad.)
           </p>
+          {/* Äldre rapporter i sessionen saknar firstBlock – därför ?. */}
+          {report.firstBlock && (
+            <p className="tabular-nums">
+              Första spärren: HTTP {report.firstBlock.status} efter ca{" "}
+              {report.firstBlock.callsBefore} anrop (
+              {report.firstBlock.callsInPrev5Min} de senaste 5 min).
+            </p>
+          )}
         </div>
       )}
 
