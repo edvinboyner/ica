@@ -251,6 +251,8 @@ export interface CallReport {
   searchSkipped: boolean;
   /** Om budgeten pausade körningen: tidpunkt (epoch ms) då anrop får prövas igen */
   pausedUntil: number | null;
+  /** Hur mycket som kom från sparade priser i stället för nya anrop (saknas i äldre rapporter) */
+  cache?: { catalogueHits: number; searchHits: number; oldestAt: number | null };
   /** Högsta antal anrop i något 5-minutersfönster under den här körningen */
   peakIn5Min: number;
   /** Alla anrop de senaste 5 min, inkl. andra operationer (t.ex. korgkontroll) */
@@ -267,6 +269,7 @@ export interface ReportOptions {
   storesAvailable?: number;
   searchSkipped?: boolean;
   pausedUntil?: number | null;
+  cache?: { catalogueHits: number; searchHits: number; oldestAt: number | null };
   /**
    * Antal VAROR (inte anrop) där sökningen svarade utan träff. Behövs eftersom flera
    * varor kan dela ett sökanrop; om det saknas räknas anrop utan träff.
@@ -315,6 +318,7 @@ export function buildCallReport(
     storesAvailable: options.storesAvailable ?? 0,
     searchSkipped: options.searchSkipped ?? false,
     pausedUntil: options.pausedUntil ?? null,
+    ...(options.cache ? { cache: options.cache } : {}),
     peakIn5Min: peakInWindow(records),
     callsLast5Min: options.callsLast5Min ?? countInWindow(records, now),
     firstBlock: findFirstBlock(records, options.windowLog ?? records),

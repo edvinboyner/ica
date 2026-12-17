@@ -25,6 +25,7 @@ import {
   type BudgetState,
   type CallBudget,
 } from "../api/callBudget";
+import { createPriceCache, searchKey, type CacheStorage, type CachedSearch } from "../api/priceCache";
 import {
   MAX_STORES_PER_RUN,
   groupSearchJobs,
@@ -336,13 +337,25 @@ async function runComparison(
   // Alla anrop loggas (recorder) och går via den gemensamma budgeten.
   const ctx: ApiContext = { recorder, budget };
 
+  // Rensa utgångna cacheposter och nollställ räknaren för vad som kom från cachen.
+  priceCache.resetUsage();
+  await priceCache.prune().catch(() => undefined);
+
   // Ett sortiment hämtas högst en gång per körning: källbutiken behövs både för att
   // fylla i varunamn i korgen och som en av butikerna som jämförs.
   const catalogueMemo = new Map<string, Promise<StoreCatalogue>>();
   const getCatalogue = (id: string): Promise<StoreCatalogue> => {
     let p = catalogueMemo.get(id);
     if (!p) {
-      p = fetchStoreCatalogue(id, ctx);
+      p = (async () => {
+        // Sparat sortiment (högst 12 h gammalt) ger inga anrop alls.
+        const cached = await priceCache.getCatalogue(id).catch(() => null);
+        if (cached) return cached;
+        const fetched = await fetchStoreCatalogue(id, ctx);
+        // Bara kompletta sortiment sparas; misslyckad sparning får aldrig stoppa körningen.
+        await priceCache.putCatalogue(id, fetched).catch(() => undefined);
+        return fetched;
+      })();
       catalogueMemo.set(id, p);
     }
     return p;
@@ -456,8 +469,10 @@ async function runComparison(
     throw new Error("NO_STORES");
   }
 
-  // Tillfällig begränsning tills användaren kan välja butiker själv: hemmabutiken
-  // plus ett fåtal till. Kostnaden växer med antalet butiker (2 + varor anrop var).
+  // Alla butiker som levererar till postnumret jämförs. Hemmabutiken kommer först och
+  // resten i fast ordning, så att en körning som pausas mitt i (budget eller spärr)
+  // har hunnit klart med de första. Det som är hämtat sparas i cachen, så nästa körning
+  // fortsätter där den förra slutade i stället för att börja om.
   const selection = selectStores(allStores, storeId, MAX_STORES_PER_RUN);
   const stores = selection.selected;
   diagnostics.storesAvailable = allStores.length;
@@ -594,13 +609,40 @@ async function runComparison(
     Map<string, { price: number | null; available: boolean; maxDealUnits?: number; lookup: LookupStatus }>
   >();
 
-  if (iframeJobs.length > 0 && icaTabId === null) {
+  // Sparade sökresultat (högst 6 h gamla) används direkt – bara det som saknas söks.
+  const jobsToRun: SearchJob[] = [];
+  const jobQuantity = new Map<string, number>(); // `${butik}:${vara}` → antal i korgen
+  {
+    const jobsByStore = new Map<string, SearchJob[]>();
+    for (const job of iframeJobs) {
+      jobQuantity.set(`${job.storeId}:${job.retailerProductId}`, job.quantity);
+      const list = jobsByStore.get(job.storeId) ?? [];
+      list.push(job);
+      jobsByStore.set(job.storeId, list);
+    }
+    for (const [sid, jobs] of jobsByStore) {
+      const hits = await priceCache
+        .getSearches(sid, jobs.map((j) => ({ retailerProductId: j.retailerProductId, quantity: j.quantity })))
+        .catch(() => new Map());
+      for (const job of jobs) {
+        const hit = hits.get(searchKey(job.retailerProductId, job.quantity));
+        if (!hit) {
+          jobsToRun.push(job);
+          continue;
+        }
+        if (!iframeByStore.has(sid)) iframeByStore.set(sid, new Map());
+        iframeByStore.get(sid)!.set(job.retailerProductId, hit);
+      }
+    }
+  }
+
+  if (jobsToRun.length > 0 && icaTabId === null) {
     // Utan öppen ICA-flik kan sökningen inte köras – säg det i stället för att tiga.
     diagnostics.searchSkipped = true;
   }
 
-  if (iframeJobs.length > 0 && icaTabId !== null) {
-    const groups: SearchGroup[] = groupSearchJobs(iframeJobs);
+  if (jobsToRun.length > 0 && icaTabId !== null) {
+    const groups: SearchGroup[] = groupSearchJobs(jobsToRun);
     const runOptions: SearchRunOptions = {
       maxConcurrent: SEARCH_MAX_CONCURRENT,
       minGapMs: DEFAULT_BUDGET_CONFIG.minGapMs,
@@ -647,6 +689,10 @@ async function runComparison(
       await budget.settle(reserved, made);
 
       let blockedInBatch = false;
+      const toCache = new Map<
+        string,
+        Array<{ retailerProductId: string; quantity: number; result: CachedSearch }>
+      >();
       for (const r of results) {
         if (r.at === 0) continue; // aldrig påbörjad (avbruten efter spärr)
         const retryAfterSec = parseRetryAfter(r.retryAfterRaw);
@@ -666,13 +712,24 @@ async function runComparison(
         const lookup = lookupStatusFor(raw);
         if (lookup === "no_match") diagnostics.noMatchItems += 1;
         if (lookup === "blocked") blockedInBatch = true;
-        if (!iframeByStore.has(r.storeId)) iframeByStore.set(r.storeId, new Map());
-        iframeByStore.get(r.storeId)!.set(r.retailerProductId, {
+        const entry = {
           price: r.price,
           available: r.available,
           lookup,
           ...(r.maxDealUnits !== undefined ? { maxDealUnits: r.maxDealUnits } : {}),
-        });
+        };
+        if (!iframeByStore.has(r.storeId)) iframeByStore.set(r.storeId, new Map());
+        iframeByStore.get(r.storeId)!.set(r.retailerProductId, entry);
+        // Spara tryggt resultat (träff eller verkligt "saknas"); spärr/fel sparas inte.
+        const qty = jobQuantity.get(`${r.storeId}:${r.retailerProductId}`);
+        if (qty !== undefined) {
+          const list = toCache.get(r.storeId) ?? [];
+          list.push({ retailerProductId: r.retailerProductId, quantity: qty, result: entry });
+          toCache.set(r.storeId, list);
+        }
+      }
+      for (const [sid, entries] of toCache) {
+        await priceCache.putSearches(sid, entries).catch(() => undefined);
       }
 
       done += batch.length;
@@ -754,6 +811,11 @@ const budget: CallBudget = createCallBudget({
       | BudgetState
       | undefined,
   save: (state) => chrome.storage.local.set({ [BUDGET_STATE_KEY]: state }),
+});
+
+/** Sparade priser per butik (sortiment 12 h, sökresultat 6 h) i chrome.storage.local. */
+const priceCache = createPriceCache({
+  storage: chrome.storage.local as unknown as CacheStorage,
 });
 
 /**
@@ -843,6 +905,7 @@ async function finalizeCallReport(
     searchSkipped: diagnostics.searchSkipped,
     pausedUntil: diagnostics.pausedUntil,
     noMatchItems: diagnostics.noMatchItems,
+    cache: priceCache.usage(),
     callsLast5Min: countInWindow(fullLog, now),
     windowLog: fullLog,
     now,

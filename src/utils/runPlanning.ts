@@ -6,8 +6,11 @@ import type { Store } from "../api/types";
 
 // ─── Butiksurval (tillfällig begränsning tills riktigt butiksval finns) ──────
 
-/** Högsta antal butiker (inkl. hemmabutiken) som jämförs i en körning. */
-export const MAX_STORES_PER_RUN = 6;
+/**
+ * Högsta antal butiker (inkl. hemmabutiken) som jämförs i en körning. Högt satt:
+ * priscachen gör att bara det som saknas hämtas, och budgeten sprider ut anropen.
+ */
+export const MAX_STORES_PER_RUN = 200;
 
 /**
  * Rangordning efter butikstyp. OBS: en HEURISTIK, ej verifierad mot verkliga

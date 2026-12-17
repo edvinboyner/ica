@@ -154,7 +154,12 @@ beforeEach(async () => {
   env.local.storeId = "home"; // sätts i verkligheten av content-scriptet
   await import("./service-worker");
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(async () => {
+  // Handlern svarar innan dess finally-block (rapport, rensning av förlopp) är klart.
+  // Vänta in det innan chrome-stubben tas bort, annars kastar den sista skrivningen.
+  await vi.waitFor(() => expect(env.session.comparisonProgress).toBeUndefined());
+  vi.unstubAllGlobals();
+});
 
 const compare = (storeId = "home") => env.send({ type: "GET_COMPARISON", zipCode: "12345", storeId });
 const report = async () => {
@@ -163,22 +168,50 @@ const report = async () => {
 };
 
 describe("jämförelse med många butiker", () => {
-  it("jämför högst 6 av 64 butiker och gör få anrop", async () => {
-    route(64);
-    const resp = await compare();
-    expect(resp.type).toBe("COMPARISON_RESULT");
-    expect(resp.data.stores).toHaveLength(6);
+  it("jämför alla butiker – och en omkörning kräver bara butikslista och korg", async () => {
+    route(40);
+    const first = await compare();
+    expect(first.type).toBe("COMPARISON_RESULT");
+    expect(first.data.stores).toHaveLength(40);
 
-    const r = await report();
-    expect(r).toMatchObject({ storesCompared: 6, storesAvailable: 64, blocked: 0 });
-    // butikslista 1 + korg 1 + sortiment 6×2 (hemmabutiken återanvänds) + sökningar 6×2 (2 varor × 6 butiker)
+    const r1 = await report();
+    expect(r1).toMatchObject({ storesCompared: 40, storesAvailable: 40, blocked: 0 });
+    // butikslista 1 + korg 1 + sortiment 40×2 (hemmabutiken återanvänds) + sökningar 40×2
     expect(callsTo("/store/v1")).toBe(1);
     expect(callsTo("/carts/active")).toBe(1);
-    expect(callsTo("v5/product-pages")).toBe(12);
-    expect(callsTo("v6/product-pages/search")).toBe(12);
-    expect(fetchMock).toHaveBeenCalledTimes(26);
-    expect(r.total).toBe(26);
-    // Förut: 4 + 2·64 = 132 anrop som allra minst
+    expect(callsTo("v5/product-pages")).toBe(80);
+    expect(callsTo("v6/product-pages/search")).toBe(80);
+    expect(r1.total).toBe(162);
+    expect(r1.cache?.catalogueHits ?? 0).toBe(0);
+
+    // Samma korg igen: sortiment och sökresultat kommer från cachen.
+    fetchMock.mockClear();
+    delete env.session.callReport; // report() väntar annars inte på den nya rapporten
+    const second = await compare();
+    expect(second.type).toBe("COMPARISON_RESULT");
+    expect(second.data.stores).toHaveLength(40);
+    expect(callsTo("v5/product-pages")).toBe(0);
+    expect(callsTo("v6/product-pages/search")).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // butikslista + korg
+    const r2 = await report();
+    expect(r2.cache).toMatchObject({ catalogueHits: 40, searchHits: 80 });
+    // Priserna är desamma som i den första körningen.
+    expect(second.data.stores.map((x: any) => x.totalPrice)).toEqual(
+      first.data.stores.map((x: any) => x.totalPrice)
+    );
+  });
+
+  it("sparar inte sortiment eller sökresultat som spärrades", async () => {
+    // Alla v6-sökningar spärras (429); sortimenten går bra.
+    route(4, (u) => (u.includes("v6/product-pages/search") ? res(429, {}, { "retry-after": "120" }) : undefined));
+    await compare();
+    const keys = Object.keys(env.local);
+    expect(keys.some((k) => k.startsWith("catCache:"))).toBe(true);
+    // Inget spärrat sökresultat får hamna i cachen.
+    const srch = keys.filter((k) => k.startsWith("srchCache:"));
+    for (const k of srch) {
+      expect(Object.values(env.local[k] as Record<string, any>).every((e) => e.lookup === "found" || e.lookup === "no_match")).toBe(true);
+    }
   });
 
   it("hämtar källbutikens sortiment bara en gång (inte en gång för namn och en gång som butik)", async () => {

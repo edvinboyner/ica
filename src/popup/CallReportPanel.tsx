@@ -23,6 +23,11 @@ interface CallReportPanelProps {
  * Visar hur många anrop körningen gjorde och vilka statuskoder som kom tillbaka.
  * Skiljer tydligt på "spärrad" (429/403/202) och "varan saknas" (200 utan träff).
  */
+/** Klockslag (HH:MM) för när en sparad uppgift hämtades. */
+function formatCacheClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
+}
+
 export default function CallReportPanel({ report }: CallReportPanelProps) {
   if (!report || report.total === 0) return null;
 
@@ -41,8 +46,18 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
     <div className="space-y-2">
       {storesAvailable > storesCompared && (
         <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-700 leading-snug">
-          Jämförde {storesCompared} av {storesAvailable} butiker. Antalet begränsas
-          tillfälligt för att hålla anropen nere (fler butiker = fler anrop).
+          Jämförde {storesCompared} av {storesAvailable} butiker. Resten hann inte hämtas
+          (paus, spärr eller fel). Det som redan hämtats är sparat, så kör om efter pausen
+          så fortsätter jämförelsen där den slutade.
+        </div>
+      )}
+
+      {report.cache && (report.cache.catalogueHits > 0 || report.cache.searchHits > 0) && (
+        <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-700 leading-snug">
+          Sparade priser användes för {report.cache.catalogueHits} butiker och{" "}
+          {report.cache.searchHits} varor (inga nya anrop för dem)
+          {report.cache.oldestAt ? `, äldst från kl ${formatCacheClock(report.cache.oldestAt)}` : ""}.
+          Sparade priser gäller i högst 12 timmar.
         </div>
       )}
 

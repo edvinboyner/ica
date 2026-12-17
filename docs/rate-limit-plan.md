@@ -23,6 +23,25 @@ Byggt i steg 2 (utöver steg 1):
 - Tester: 202 st (budget, klient med mockade svar, injicerade funktioner,
   integrationstest av service workern). Inga riktiga ICA-anrop görs i testerna.
 
+Byggt efter steg 2 (2026-12-17, på användarens begäran "gör bara så att det fungerar"):
+- `src/api/priceCache.ts` – priscache **per butik**: sortiment 12 h, sökresultat
+  (kampanjpriser per vara, antal ingår i nyckeln) 6 h. Sparas i `storage.local`.
+  Ofullständiga sortiment och spärrade/felaktiga/ej kontrollerade sökresultat sparas
+  aldrig. Utgångna poster rensas vid varje körning.
+- Taket på 6 butiker är borttaget: alla butiker jämförs, hemmabutiken först. En
+  *kall* körning är begränsad av budgeten (60 anrop/5 min) och pausas om den inte
+  hinner; det som hunnit hämtas är sparat, så nästa körning fortsätter där den
+  slutade. En körning med färsk cache kräver bara butikslista + korg (2 anrop).
+- Kvaliteten på rabattkontrollen är oförändrad: samma sökningar görs för alla
+  butiker – de görs bara en gång per 6 h i stället för vid varje körning.
+- Rapporten visar hur mycket som kom från cachen och hur gamla priserna är.
+- Kvar: ingen knapp för att tvinga uppdatering (cachen går ut av sig själv),
+  ingen planerare/kostnadsvisning, ingen butiksväljare. Gränsen för ICA:s
+  hastighetsskydd är fortfarande okänd (mäts passivt via rapporten).
+- ICA:s köpvillkor (ica.se/handlaonline-kopvillkor) saknar bestämmelser om
+  automatiserad åtkomst; avsnitt 1.2 ger butiken rätt att spärra konton vid
+  "otillbörligt beteende" som "försvårar" nätbutiken eller "orsakar skada".
+
 ## Bakgrund och hypotes
 
 Hypotes (OBEKRÄFTAD): ICA har infört en gräns på runt 80 API-anrop per 5 minuter.

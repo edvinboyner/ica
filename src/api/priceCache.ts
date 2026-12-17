@@ -1,0 +1,237 @@
+/**
+ * Cache för priser, så att samma butik och vara inte hämtas om från ICA i onödan.
+ *
+ * Två lager, båda PER BUTIK (priser skiljer sig mellan butiker, så nycklarna
+ * innehåller alltid butikens id):
+ *   • sortiment  – en post per butik (`catCache:<butik>`), livslängd 12 h
+ *   • sökresultat – en post per butik (`srchCache:<butik>`), nyckel `<vara>:<antal>`,
+ *                  livslängd 6 h. Antalet ingår eftersom flerköpserbjudanden
+ *                  ("2 för 70 kr") ger olika pris beroende på hur många som köps.
+ *
+ * Bara KOMPLETTA och TRYGGA svar sparas: ett sortiment där något anrop misslyckades,
+ * eller ett sökresultat som blev spärrat/fel, sparas aldrig – annars skulle ett fel
+ * leva kvar i timmar.
+ *
+ * Modulen är ren (lagringen och klockan injiceras) och kan enhetstestas.
+ */
+import type { LookupStatus } from "./callLog";
+import type { Product } from "./types";
+import type { StoreCatalogue } from "./icaClient";
+
+/** Livslängd för ett sparat sortiment. */
+export const CATALOGUE_TTL_MS = 12 * 60 * 60 * 1000;
+/** Livslängd för sparade sökresultat (kampanjer byter oftare än ordinarie priser). */
+export const SEARCH_TTL_MS = 6 * 60 * 60 * 1000;
+
+const CAT_PREFIX = "catCache:";
+const SRCH_PREFIX = "srchCache:";
+
+/** Minimal lagring (chrome.storage.local uppfyller detta). */
+export interface CacheStorage {
+  get(keys: string | string[] | null): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: string | string[]): Promise<void>;
+}
+
+/** Sparad vara – bara fälten som prisberäkningen använder (håller storleken nere). */
+interface CompactProduct {
+  i: string; // productId
+  r?: string; // retailerProductId
+  n: string; // namn (behövs för att fylla i varunamn i korgen)
+  a?: string; // hyllpris (price.amount)
+  c?: string; // aktuellt pris (price.current.amount)
+  m?: string; // äldre kampanjfält (promoPrice.amount)
+}
+
+interface CatalogueEntry {
+  at: number;
+  lihpAdded: number;
+  products: CompactProduct[];
+}
+
+/** Ett sparat sökresultat för en vara i en butik. */
+export interface CachedSearch {
+  price: number | null;
+  available: boolean;
+  maxDealUnits?: number;
+  lookup: LookupStatus;
+}
+
+interface SearchEntry extends CachedSearch {
+  at: number;
+}
+
+type SearchMap = Record<string, SearchEntry>;
+
+export function compactProduct(p: Product): CompactProduct {
+  return {
+    i: p.productId,
+    ...(p.retailerProductId ? { r: p.retailerProductId } : {}),
+    n: p.name,
+    ...(p.price?.amount !== undefined ? { a: p.price.amount } : {}),
+    ...(p.price?.current?.amount !== undefined ? { c: p.price.current.amount } : {}),
+    ...(p.promoPrice?.amount !== undefined ? { m: p.promoPrice.amount } : {}),
+  };
+}
+
+export function expandProduct(c: CompactProduct): Product {
+  const price =
+    c.a !== undefined || c.c !== undefined
+      ? {
+          amount: c.a ?? c.c ?? "0",
+          currency: "SEK",
+          ...(c.c !== undefined ? { current: { amount: c.c } } : {}),
+        }
+      : undefined;
+  return {
+    productId: c.i,
+    name: c.n,
+    ...(c.r ? { retailerProductId: c.r } : {}),
+    ...(price ? { price } : {}),
+    ...(c.m !== undefined ? { promoPrice: { amount: c.m, currency: "SEK" } } : {}),
+  };
+}
+
+/** Nyckel för ett sökresultat inom en butik. */
+export function searchKey(retailerProductId: string, quantity: number): string {
+  return `${retailerProductId}:${quantity}`;
+}
+
+/** Är resultatet värt att spara? Spärr, fel och "ej kontrollerad" sparas aldrig. */
+export function isCacheableLookup(lookup: LookupStatus): boolean {
+  return lookup === "found" || lookup === "no_match";
+}
+
+export interface PriceCacheOptions {
+  storage: CacheStorage;
+  now?: () => number;
+  catalogueTtlMs?: number;
+  searchTtlMs?: number;
+}
+
+/** Hur mycket av en körning som kom från cachen (visas i rapporten). */
+export interface CacheUsage {
+  catalogueHits: number;
+  searchHits: number;
+  /** Tidpunkt för den äldsta cachade uppgiften som användes, annars null */
+  oldestAt: number | null;
+}
+
+export interface PriceCache {
+  getCatalogue(storeId: string): Promise<StoreCatalogue | null>;
+  putCatalogue(storeId: string, catalogue: StoreCatalogue): Promise<void>;
+  getSearches(
+    storeId: string,
+    wanted: ReadonlyArray<{ retailerProductId: string; quantity: number }>
+  ): Promise<Map<string, CachedSearch>>;
+  putSearches(
+    storeId: string,
+    entries: ReadonlyArray<{ retailerProductId: string; quantity: number; result: CachedSearch }>
+  ): Promise<void>;
+  /** Tar bort utgångna poster så att lagringen inte växer i det oändliga. */
+  prune(): Promise<number>;
+  usage(): CacheUsage;
+  resetUsage(): void;
+}
+
+export function createPriceCache(options: PriceCacheOptions): PriceCache {
+  const { storage } = options;
+  const now = options.now ?? Date.now;
+  const catTtl = options.catalogueTtlMs ?? CATALOGUE_TTL_MS;
+  const srchTtl = options.searchTtlMs ?? SEARCH_TTL_MS;
+
+  let usage: CacheUsage = { catalogueHits: 0, searchHits: 0, oldestAt: null };
+  const noteUse = (at: number): void => {
+    usage.oldestAt = usage.oldestAt === null ? at : Math.min(usage.oldestAt, at);
+  };
+
+  // Skrivningar till samma butiks sökpost köas så att två batchar inte skriver över varandra.
+  let writeChain: Promise<unknown> = Promise.resolve();
+  const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = writeChain.then(fn, fn);
+    writeChain = next.catch(() => undefined);
+    return next;
+  };
+
+  const fresh = (at: number, ttl: number): boolean => {
+    const age = now() - at;
+    return age >= 0 && age < ttl; // en klocka som gått bakåt räknas som ogiltig
+  };
+
+  return {
+    async getCatalogue(storeId) {
+      const key = CAT_PREFIX + storeId;
+      const entry = (await storage.get(key))[key] as CatalogueEntry | undefined;
+      if (!entry || !Array.isArray(entry.products) || !fresh(entry.at, catTtl)) return null;
+      usage.catalogueHits += 1;
+      noteUse(entry.at);
+      return { products: entry.products.map(expandProduct), failedCalls: 0, lihpAdded: entry.lihpAdded };
+    },
+
+    async putCatalogue(storeId, catalogue) {
+      // Ofullständigt sortiment (ett anrop misslyckades) sparas inte.
+      if (catalogue.failedCalls !== 0 || catalogue.products.length === 0) return;
+      const entry: CatalogueEntry = {
+        at: now(),
+        lihpAdded: catalogue.lihpAdded,
+        products: catalogue.products.map(compactProduct),
+      };
+      await storage.set({ [CAT_PREFIX + storeId]: entry });
+    },
+
+    async getSearches(storeId, wanted) {
+      const key = SRCH_PREFIX + storeId;
+      const map = ((await storage.get(key))[key] ?? {}) as SearchMap;
+      const out = new Map<string, CachedSearch>();
+      for (const w of wanted) {
+        const k = searchKey(w.retailerProductId, w.quantity);
+        const e = map[k];
+        if (!e || !fresh(e.at, srchTtl)) continue;
+        usage.searchHits += 1;
+        noteUse(e.at);
+        const { at: _at, ...result } = e;
+        out.set(k, result);
+      }
+      return out;
+    },
+
+    putSearches(storeId, entries) {
+      const cacheable = entries.filter((e) => isCacheableLookup(e.result.lookup));
+      if (cacheable.length === 0) return Promise.resolve();
+      return serialized(async () => {
+        const key = SRCH_PREFIX + storeId;
+        const map = ((await storage.get(key))[key] ?? {}) as SearchMap;
+        const t = now();
+        for (const e of cacheable) {
+          map[searchKey(e.retailerProductId, e.quantity)] = { ...e.result, at: t };
+        }
+        await storage.set({ [key]: map });
+      });
+    },
+
+    async prune() {
+      const all = await storage.get(null);
+      const dead: string[] = [];
+      const rewrite: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(all)) {
+        if (key.startsWith(CAT_PREFIX)) {
+          const e = value as CatalogueEntry | undefined;
+          if (!e || !fresh(e.at, catTtl)) dead.push(key);
+        } else if (key.startsWith(SRCH_PREFIX)) {
+          const map = (value ?? {}) as SearchMap;
+          const keep = Object.entries(map).filter(([, e]) => fresh(e.at, srchTtl));
+          if (keep.length === 0) dead.push(key);
+          else if (keep.length !== Object.keys(map).length) rewrite[key] = Object.fromEntries(keep);
+        }
+      }
+      if (dead.length) await storage.remove(dead);
+      if (Object.keys(rewrite).length) await storage.set(rewrite);
+      return dead.length;
+    },
+
+    usage: () => ({ ...usage }),
+    resetUsage() {
+      usage = { catalogueHits: 0, searchHits: 0, oldestAt: null };
+    },
+  };
+}
