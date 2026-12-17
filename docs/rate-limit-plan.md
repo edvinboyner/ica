@@ -293,8 +293,15 @@ Källa: användaren klistrade in ICA-sidans egen `PUT /stores/{id}/api/webproduc
 
 - **Slutsats 1 (säker):** decorate returnerar butikens egna hyllpriser även för en annan butik
   => ordinarie pris för hela korgen ≈ 1 anrop/butik.
-- **Öppet:** kampanjer kom bara för hemmabutiken. Antingen saknar 1004501 just de kampanjerna,
-  eller så returneras `promotions[]` bara för användarens aktuella butik. Avgörs genom att
-  jämföra med tilläggets cachade sökresultat (`srchCache:1004501`, inga nya ICA-anrop) eller
-  med en annan butik av samma format. Tills dess får decorate **inte** ersätta per-vara-sökning
-  för kampanj-/Stammis-varor (kvalitetskravet: samma rabatter i alla butiker).
+- **Avgjort (test 3, manuellt, 1 anrop per butik mot 1003415 och 1051011):** decorate returnerar
+  kampanjer även för andra butiker än användarens egen, och de stämmer med tilläggets cachade
+  sökresultat: Morötter Eko 1kg `15 kr/st` (hyllpris 28.98 resp. 19.90) och God Morgon Apelsin 1l
+  `20 kr/st` (hyllpris 23.98 resp. 23.95). `productId` är samma UUID i alla butiker. 1004501 hade
+  alltså helt enkelt inte de tre kampanjerna. Kampanjer är **inte** bundna till aktuell butik.
+- **Konsekvens:** hyllpris + kampanjer för hela korgen ≈ 1 decorate-anrop per butik (≈64) i stället
+  för katalog + per-vara-sökningar. Befintlig tolkning av `N för X kr` och `X kr/st` i
+  `mainWorld.ts` kan återanvändas på `promotions[].description`.
+- **Fortfarande overifierat:** Stammis-/medlemspris utan `OFFER`-typ, `price.current` i decorate-svaret,
+  varor butiken inte säljer, max antal id per anrop (24 fungerade), `requiredProductQuantity` som saknas.
+- (Tidigare öppen fråga, nu löst:) kampanjer kom bara för hemmabutiken i test 2 – förklaringen var
+  att 1004501 saknade just de kampanjerna.
