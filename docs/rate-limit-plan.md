@@ -256,3 +256,23 @@ butik inte skapar fler anrop, persistens av budgetstate.
 - apply-quantity och korg-API:ets skrivväg är otestade.
 - `node_modules/` och `dist/` är spårade i git; `npm ci` på en annan plattform
   ändrar `node_modules` (macOS-binärer). Överväg `.gitignore`.
+
+## Fynd: ICA:s egen "decorate"-förfrågan (observerad i webbläsaren, 2026-12-17)
+
+Källa: användaren klistrade in ICA-sidans egen `PUT /stores/{id}/api/webproductpagews/v6/products`
+(förfrågan + svar, hemmabutiken). Inga cookies/tokens ingår i det som sparas här.
+
+- **Request-kropp = ren JSON-lista med `productId` (UUID)**, t.ex. 24 id:n i ett anrop.
+  (Alltså var vårt första konsoltest rätt formad; 403 där berodde sannolikt på WAF-flaggad session.)
+- **Svar** `{ products[], missedPromotions[], restrictedGroups }`. Per produkt: `productId`,
+  `retailerProductId`, `name`, `price.amount`, `unitPrice`, `available`, `promotions[]`.
+- `promotions[]` innehåller `promoId`, `description` (text, t.ex. "3 för 45 kr", "2 för 249 kr"),
+  `requiredProductQuantity` (saknas ibland, t.ex. på en dubblett-kampanj), `type: "OFFER"`.
+  => flerköpspriser finns i svaret *utan* per-vara-sökning. Priset måste tolkas ur `description`.
+- `missedPromotions[]` visar kampanjer som inte aktiverats ännu (krävd mängd per produkt).
+- **Ej verifierat:** (1) att Stammis-/medlemspriser ingår (alla observerade var `OFFER`),
+  (2) om andra butikers priser fås med samma `productId` mot en annan butiks sökväg,
+  (3) beteende för produkter som butiken inte säljer, (4) om 24+ id per anrop är tillåtet.
+- **Konsekvens om (2) håller:** en jämförelse kan kosta ~1 anrop per butik (≈64) i stället
+  för katalog + per-vara-sökningar. Ska verifieras med ETT manuellt anrop i användarens egen
+  webbläsare innan något byggs. Inga bypass-metoder; mockade svar i tester.
