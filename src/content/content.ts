@@ -1,6 +1,8 @@
 // Content script: runs on handlaprivatkund.ica.se
 // Reads storeId from multiple sources and relays it to the service worker
 
+import { isExtensionContextValid, safeSendMessage } from "./contextGuard";
+
 /** Deep-search an object for a key matching a pattern, returns first string found */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function deepFind(obj: any, keyPattern: RegExp, depth = 0): string | null {
@@ -76,45 +78,82 @@ function extractState(): { storeId: string | null; regionId: string | null } {
   return { storeId, regionId };
 }
 
-function sendStateToBackground() {
-  const { storeId, regionId } = extractState();
-  if (storeId) {
-    chrome.runtime.sendMessage({
-      type: "ICA_INITIAL_STATE",
-      storeId,
-      regionId,
-    });
+// --- Livscykel -------------------------------------------------------------
+// Om tillägget laddas om medan fliken är öppen blir detta script föräldralöst.
+// Då kopplar vi bort alla lyssnare och slutar tyst (inga konsolfel).
+
+let torndown = false;
+let observer: MutationObserver | null = null;
+
+/** Stänger av observer och lyssnare. Idempotent. */
+function teardown(): void {
+  if (torndown) return;
+  torndown = true;
+  observer?.disconnect();
+  observer = null;
+  window.removeEventListener("message", onWindowMessage);
+  try {
+    chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+  } catch {
+    // chrome.runtime kan vara avkopplat – inget att städa då.
   }
 }
 
-// Send immediately if page is loaded
-sendStateToBackground();
+/** Skickar meddelande; vid död kontext städas allt bort. */
+function send(message: unknown): void {
+  if (torndown) return;
+  safeSendMessage(message, teardown);
+}
 
-// Also send when navigation occurs (SPA)
-const observer = new MutationObserver(() => {
-  sendStateToBackground();
-});
-observer.observe(document.body, { childList: true, subtree: false });
+function sendStateToBackground(): void {
+  if (torndown) return;
+  // Kolla kontexten först så vi inte ens läser sidans state i onödan.
+  if (!isExtensionContextValid()) {
+    teardown();
+    return;
+  }
+  const { storeId, regionId } = extractState();
+  if (storeId) {
+    send({ type: "ICA_INITIAL_STATE", storeId, regionId });
+  }
+}
 
 // Listen for requests from popup via service worker
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message.type === "GET_INITIAL_STATE") {
-    const state = extractState();
-    sendResponse(state);
+function onRuntimeMessage(
+  message: { type?: string },
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+): boolean {
+  if (message?.type === "GET_INITIAL_STATE") {
+    sendResponse(extractState());
   }
   return true;
-});
+}
 
 // MAIN-world rebuild script cannot use chrome.* — forward progress via postMessage.
 // Only the three known rebuild message types are allowed through to prevent
 // arbitrary page scripts from sending unexpected messages to the service worker.
 const ALLOWED_MSG_TYPES = new Set(["REBUILD_STARTED", "REBUILD_PROGRESS", "REBUILD_COMPLETE"]);
 
-window.addEventListener("message", (event: MessageEvent) => {
+function onWindowMessage(event: MessageEvent): void {
   if (event.source !== window) return;
   const d = event.data as { __icaExt?: boolean; type?: string } | null;
   if (!d || d.__icaExt !== true || typeof d.type !== "string") return;
   if (!ALLOWED_MSG_TYPES.has(d.type)) return;
   const { __icaExt: _x, ...msg } = d as Record<string, unknown>;
-  chrome.runtime.sendMessage(msg);
-});
+  send(msg);
+}
+
+if (isExtensionContextValid()) {
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  window.addEventListener("message", onWindowMessage);
+
+  // Send immediately if page is loaded
+  sendStateToBackground();
+
+  // Also send when navigation occurs (SPA)
+  observer = new MutationObserver(() => {
+    sendStateToBackground();
+  });
+  observer.observe(document.body, { childList: true, subtree: false });
+}
