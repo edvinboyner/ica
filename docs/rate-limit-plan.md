@@ -405,3 +405,19 @@ ovan ger det mesta av nyttan utan extra anrop); "tvinga uppdatering" av cachen; 
   är redan sparad i användarens webbläsare och gäller likadant.
 - En kall körning mot 64 butiker (≈ 66 anrop) tar därmed två fönster (≈ 8–9 min); därefter räcker
   cachen i 6 h, och ändrad mängd eller nya varor kostar få anrop tack vare rådatacachen och fyllnaden.
+
+## Verifierat i riktig användning (2026-12-18, användarens egna körningar)
+
+| Körning | Anrop | Status | Resultat |
+|---|---|---|---|
+| Kall, 64 butiker (budget 60, tempo 5 s) | 50 | 49 × 200, 1 × 405 captcha | 47 av 64 jämförda, stopp direkt, delresultat + lista över ej jämförda |
+| Fortsätt efter paus | 19 | 19 × 200 | 64 av 64; 235 varor från cachen |
+| Ändrad mängd på en vara | **2** | 2 × 200 | 64 av 64; 320 varor från cachen, priser omräknade lokalt (+65,00 kr i alla butiker) |
+| Ny vara (6 varor, budget 40/5 min) | 66 | **66 × 200, 0 spärrar**, högst 41 anrop i ett 5-minutersfönster | 64 av 64, billigast fortfarande användarens egen butik (343,17 kr; näst Österåker 345,95 kr) |
+
+- Ingen gul varning om korgpris lägre än uppslaget (`priceGapItems` = 0): decorate verkar innehålla de
+  kampanjer/medlemspriser som korgen använder (testat med 5–6 varor).
+- Marginalen mot den observerade captcha-gränsen (46–49 anrop/5 min) är ca 5 anrop vid toppen (41);
+  sänk `limit` i `callBudget.ts` om captcha kommer igen.
+- Ej verifierat i riktig körning: fyllnad ur historik (märks först när cachen gått ut), kampanjer med
+  "Max N erbj/hushåll" och mycket stora korgar (>24 varor, flera anrop per butik).
