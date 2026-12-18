@@ -392,3 +392,16 @@ Utvecklat utan att köra något mot ICA (allt med mockade svar, 290 tester).
 
 **Ej gjort / idéer:** bakgrundsförvärmning med egna anrop (kräver att ICA:s gräns är känd – fyllnaden
 ovan ger det mesta av nyttan utan extra anrop); "tvinga uppdatering" av cachen; butiksval.
+
+## Körning 2: captcha efter 49 anrop trots 5 s mellan anrop (2026-12-18)
+
+- 50 anrop (1 butikslista, 1 korg, 48 decorate); **405 + captcha vid anrop 50** ("49 de senaste 5 min").
+  47 av 64 butiker hann jämföras; 17 återstår; popupen visade delresultat, lista över ej jämförda och
+  pausen ("Pausad till HH:MM") som tänkt. Stoppet var omedelbart (1 spärrat anrop).
+- Körning 1 gav captcha efter 46 lyckade anrop (3 s mellan anrop), körning 2 efter 49 (5 s mellan anrop).
+  **Slutsats: gränsen är ett antal anrop (≈ 46–50) per ca 5 min, inte ett visst tempo.** Möjligen räknas
+  användarens egna sidanrop med. Att sänka tempot från 20 till 12 anrop/min hjälpte alltså inte.
+- Budgeten sänkt till **40 anrop per 5 min** (5 s mellan anrop). Den inlärda gränsen (80 % av 49 ≈ 39)
+  är redan sparad i användarens webbläsare och gäller likadant.
+- En kall körning mot 64 butiker (≈ 66 anrop) tar därmed två fönster (≈ 8–9 min); därefter räcker
+  cachen i 6 h, och ändrad mängd eller nya varor kostar få anrop tack vare rådatacachen och fyllnaden.

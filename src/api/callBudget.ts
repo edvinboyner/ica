@@ -41,15 +41,16 @@ export interface BudgetConfig {
 }
 
 /**
- * Uppmätt 2026-12-17 (användarens egen körning): ett anrop var 3:e sekund (20/min)
- * gav captcha (HTTP 405 + x-amzn-waf-action: captcha) efter 46 anrop på 144 s.
- * Ett jämnt tempo på 12/min (ett anrop var 5:e sekund, 60 per 5 min) har tidigare
- * körts utan captcha. Standarden är därför 60 per 5 min med 5 s mellan anropen.
- * Den faktiska gränsen är fortfarande okänd; första spärren stoppar allt utan nytt
- * försök och sänker budgeten till 80 % av antalet anrop (passiv inlärning).
+ * Uppmätt 2026-12-17 (användarens egen körning, captcha = HTTP 405 + x-amzn-waf-action: captcha):
+ *   • körning 1: 3 s mellan anrop (20/min)  → captcha efter 46 lyckade anrop
+ *   • körning 2: 5 s mellan anrop (12/min)  → captcha efter 49 lyckade anrop (49 på 5 min)
+ * Gränsen verkar alltså vara ett ANTAL anrop per ca 5 min (omkring 46–50), inte ett visst
+ * tempo, och användarens egen surfning kan räknas in. Standarden är därför 40 per 5 min med
+ * 5 s mellan anropen (ca 15–20 % marginal). Efter en spärr sänks budgeten dessutom till 80 %
+ * av antalet anrop i fönstret (passiv inlärning, sparas i chrome.storage.local).
  */
 export const DEFAULT_BUDGET_CONFIG: BudgetConfig = {
-  limit: 60,
+  limit: 40,
   windowMs: 5 * 60 * 1000,
   minGapMs: 5000,
   cooldownBaseMs: 5 * 60 * 1000,
