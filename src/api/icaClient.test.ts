@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   IcaHttpError,
   fetchActiveCart,
-  fetchStoreCatalogue,
   fetchStoresForZip,
 } from "./icaClient";
 import { BudgetPausedError, type CallBudget } from "./callBudget";
@@ -28,12 +27,6 @@ function mockBudget(over: Partial<CallBudget> = {}): CallBudget {
     ...over,
   } as unknown as CallBudget;
 }
-
-const catalogue = (ids: string[]) => ({
-  productGroups: [
-    { products: ids.map((id) => ({ product: { productId: `p-${id}`, retailerProductId: id, name: id } })) },
-  ],
-});
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -130,72 +123,14 @@ describe("budgeten", () => {
   });
 });
 
-describe("fetchStoreCatalogue", () => {
-  it("slår ihop web och lihp utan dubbletter och räknar vad lihp tillför", async () => {
-    fetchMock
-      .mockResolvedValueOnce(res(200, catalogue(["A", "B"])))
-      .mockResolvedValueOnce(res(200, catalogue(["B", "C"])));
-    const r = await fetchStoreCatalogue("s1");
-    expect(r.products.map((p) => p.retailerProductId)).toEqual(["A", "B", "C"]);
-    expect(r.failedCalls).toBe(0);
-    expect(r.lihpAdded).toBe(1);
-  });
-
-  it("räknar misslyckade delanrop utan att kasta (beteendet är oförändrat)", async () => {
-    fetchMock.mockResolvedValueOnce(res(200, catalogue(["A"]))).mockResolvedValueOnce(res(429));
-    const r = await fetchStoreCatalogue("s1");
-    expect(r.failedCalls).toBe(1);
-    expect(r.products).toHaveLength(1);
-  });
-
-  it("båda misslyckas (spärr) → tom lista och failedCalls 2, så att butiken kan uteslutas", async () => {
-    fetchMock.mockResolvedValue(res(429));
-    const recorder = createCallRecorder();
-    const r = await fetchStoreCatalogue("s1", { recorder });
-    expect(r).toEqual({ products: [], failedCalls: 2, lihpAdded: 0 });
-    expect(recorder.records().filter((x) => x.outcome === "blocked")).toHaveLength(2);
-  });
-
-  it("en paus från budgeten sväljs INTE som ett vanligt fel", async () => {
-    const budget = mockBudget({
-      acquire: vi.fn(async () => {
-        throw new BudgetPausedError(Date.now() + 1000, "blocked", 429);
-      }),
-    });
-    await expect(fetchStoreCatalogue("s1", { budget })).rejects.toBeInstanceOf(BudgetPausedError);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-});
-
 describe("fetchActiveCart", () => {
   const cart = { items: [{ productId: "p-A", quantity: 2 }] };
 
-  it("enrich: false gör bara ETT anrop (korgkontrollen i popupen)", async () => {
+  it("gör bara ETT anrop (korgkontrollen i popupen och jämförelsen)", async () => {
     fetchMock.mockResolvedValue(res(200, cart));
-    const items = await fetchActiveCart("s1", undefined, { enrich: false });
+    const items = await fetchActiveCart("s1");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(items).toMatchObject([{ productId: "p-A", quantity: 2 }]);
-  });
-
-  it("standard: korg + två sortimentsanrop och fyller i namn", async () => {
-    fetchMock
-      .mockResolvedValueOnce(res(200, cart))
-      .mockResolvedValueOnce(res(200, catalogue(["A"])))
-      .mockResolvedValueOnce(res(200, catalogue([])));
-    const items = await fetchActiveCart("s1");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(items[0]).toMatchObject({ name: "A", retailerProductId: "A" });
-  });
-
-  it("loadCatalogue återanvänder ett redan hämtat sortiment (inga extra anrop)", async () => {
-    fetchMock.mockResolvedValueOnce(res(200, cart));
-    const loadCatalogue = vi.fn(async () => [
-      { productId: "p-A", retailerProductId: "A", name: "Mjölk" },
-    ]);
-    const items = await fetchActiveCart("s1", undefined, { loadCatalogue });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(loadCatalogue).toHaveBeenCalledWith("s1");
-    expect(items[0].name).toBe("Mjölk");
   });
 
   it("spärr på själva korgen kastas (korgen är ju nödvändig)", async () => {

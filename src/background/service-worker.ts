@@ -369,7 +369,7 @@ async function runComparison(
 
   // Bara productId + antal + korgpris behövs här. Namn och retailerProductId kommer
   // från prisuppslaget (decorate) längre ner, så sortimentsanropen (2 st) sparas.
-  const cartItems = await fetchActiveCart(storeId, ctx, { enrich: false });
+  const cartItems = await fetchActiveCart(storeId, ctx);
   if (!cartItems.length) {
     throw new Error("EMPTY_CART");
   }
@@ -1020,9 +1020,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       // att lämna popupen utan svar.
       const recorder = createPersistingRecorder();
       try {
-        // enrich: false → bara korgen (1 anrop). Fingeravtrycket använder bara
-        // productId + antal, så de 2 sortimentsanropen för namn behövs inte.
-        const cartItems = await fetchActiveCart(storeId, { recorder, budget }, { enrich: false });
+        // Bara korgen (1 anrop). Fingeravtrycket använder bara productId + antal.
+        const cartItems = await fetchActiveCart(storeId, { recorder, budget });
         const fp = fingerprintFromCartItems(cartItems);
         // Korgen hämtades ändå: notera varorna så att nästa körning kan fylla upp anrop med dem.
         void loadItemHistory().then((h) =>

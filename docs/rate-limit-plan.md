@@ -86,6 +86,8 @@ min = 4 + 2·S
 max = 4 + 2·S + N + S·N
 ```
 
+_Tabellen beskriver den gamla designen; funktionerna i den är numera borttagna._
+
 | Del | Anrop | Källa |
 |---|---|---|
 | Butikslista | 1 | `icaClient.ts` fetchStoresForZip |
@@ -329,8 +331,9 @@ för varor utan id.
 **Kvarstående risker (verifiera i en riktig körning):**
 1. **Stammis-/medlemspriser:** om decorate inte innehåller dem ser jämförelsen dem som hyllpris.
    Rapporten visar "N varor har ett lägre pris i din korg än prisuppslaget" (`priceGapItems`)
-   när det händer i hemmabutiken. `iframeLookupInMainWorld` (v6-sökning) finns kvar i koden
-   som möjlig reserv för just de varorna men används inte av jämförelsen i dag.
+   när det händer i hemmabutiken. Den gamla v6-sökningen (`iframeLookupInMainWorld`) och
+   sortimentshämtningen är borttagna ur koden (se git-historiken före `d142548`) och kan
+   återinföras som reserv för just de varorna om det skulle behövas.
 2. Max antal id per anrop är bara känt upp till 24.
 3. Vad ICA gör vid ~66 anrop på kort tid är fortfarande okänt; budgeten (60–100/5 min) och
    kretsbrytaren gäller som förut.

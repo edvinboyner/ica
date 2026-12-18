@@ -1,10 +1,8 @@
 import type {
   StoreResponse,
   CartResponse,
-  ProductPagesResponse,
   Store,
   CartItem,
-  Product,
 } from "./types";
 import {
   isBlockedStatus,
@@ -13,7 +11,7 @@ import {
   type CallKind,
   type CallRecorder,
 } from "./callLog";
-import { BudgetPausedError, type CallBudget } from "./callBudget";
+import type { CallBudget } from "./callBudget";
 
 /**
  * Det varje ICA-anrop behöver: loggning och (valfritt) den gemensamma budgeten.
@@ -90,84 +88,10 @@ export async function fetchStoresForZip(
   return data.forHomeDelivery.filter((s) => s.deliveryMethods.includes("HOME_DELIVERY"));
 }
 
-/** Resultat av en sortimentshämtning, med antal misslyckade delanrop. */
-export interface StoreCatalogue {
-  products: Product[];
-  /** 0–2: hur många av de två anropen (web/lihp) som misslyckades */
-  failedCalls: number;
-  /** Hur många unika varor tag=lihp tillförde utöver tag=web (avgör om det anropet behövs) */
-  lihpAdded: number;
-}
-
-/**
- * Fetch the product catalogue for a store using two parallel requests (tag=web + tag=lihp).
- * The endpoint always returns the same ~300 handpicked products regardless of offset/pagination,
- * so we run both tags in parallel and deduplicate on retailerProductId (~309 unique products).
- *
- * Beteende oförändrat: ett misslyckat anrop ger fortfarande en tom lista för den taggen.
- * Skillnaden är att misslyckandet nu räknas i `failedCalls` i stället för att försvinna,
- * så att en butik med helt tomt sortiment (t.ex. pga spärr) kan flaggas.
- */
-export async function fetchStoreCatalogue(
-  storeId: string,
-  ctx?: ApiContext
-): Promise<StoreCatalogue> {
-  const base =
-    `${SHOP_API_BASE}/${storeId}/api/webproductpagews/v5/product-pages?limit=300&offset=0`;
-  // En paus från budgeten får INTE sväljas som ett vanligt fel – då skulle butiken
-  // se ut att sakna allt. Övriga fel ger som förut en tom lista för den taggen.
-  const tolerate = (e: unknown): null => {
-    if (e instanceof BudgetPausedError) throw e;
-    return null;
-  };
-  const [r1, r2] = await Promise.all([
-    apiFetch<ProductPagesResponse>(`${base}&tag=web`, "catalogue", ctx).catch(tolerate),
-    apiFetch<ProductPagesResponse>(`${base}&tag=lihp`, "catalogue", ctx).catch(tolerate),
-  ]);
-
-  const seen = new Set<string>();
-  const products: Product[] = [];
-  let lihpAdded = 0;
-  for (const [idx, data] of [r1, r2].entries()) {
-    for (const g of data?.productGroups ?? []) {
-      for (const pw of g.products ?? []) {
-        if (!pw.product) continue;
-        const key = pw.product.retailerProductId ?? pw.product.productId;
-        if (!seen.has(key)) {
-          seen.add(key);
-          products.push(pw.product);
-          if (idx === 1) lihpAdded += 1;
-        }
-      }
-    }
-  }
-  return { products, failedCalls: [r1, r2].filter((r) => r === null).length, lihpAdded };
-}
-
-/** Bakåtkompatibel wrapper som bara returnerar produkterna. */
-export async function fetchAllProductsForStore(
-  storeId: string,
-  ctx?: ApiContext
-): Promise<Product[]> {
-  return (await fetchStoreCatalogue(storeId, ctx)).products;
-}
-
-export interface FetchCartOptions {
-  /**
-   * Hämta sortimentet för att fylla i namn och retailerProductId (2 extra anrop).
-   * Korgkontrollen i popupen behöver bara productId + antal och sätter detta till false.
-   */
-  enrich?: boolean;
-  /** Hur sortimentet hämtas (så att körningen kan återanvända det för källbutiken). */
-  loadCatalogue?: (storeId: string) => Promise<Product[]>;
-}
-
 export async function fetchActiveCart(
   storeId: string,
-  ctx?: ApiContext,
-  options: FetchCartOptions = {}
+  ctx?: ApiContext
 ): Promise<CartItem[]> {
-  const { enrich = true, loadCatalogue } = options;
   const url = `${SHOP_API_BASE}/${storeId}/api/cart/v1/carts/active`;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const data = await apiFetch<any>(url, "cart", ctx);
@@ -187,26 +111,6 @@ export async function fetchActiveCart(
       finalPrice: i.finalPrice ?? nested.finalPrice,
     };
   });
-
-  if (!enrich) return items;
-
-  // Enrich with name + retailerProductId from the full product catalogue
-  try {
-    const allProducts = loadCatalogue
-      ? await loadCatalogue(storeId)
-      : await fetchAllProductsForStore(storeId, ctx);
-    const productMap = new Map<string, Product>();
-    for (const p of allProducts) productMap.set(p.productId, p);
-    for (const item of items) {
-      const p = productMap.get(item.productId);
-      if (p) {
-        item.name = p.name;
-        item.retailerProductId = p.retailerProductId;
-      }
-    }
-  } catch {
-    // best-effort — items will fall back to UUID display
-  }
 
   return items;
 }

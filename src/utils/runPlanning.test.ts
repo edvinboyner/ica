@@ -1,10 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {
-  groupSearchJobs,
-  searchQueryFor,
-  selectStores,
-  type SearchJob,
-} from "./runPlanning";
+import { selectStores } from "./runPlanning";
 import type { Store } from "../api/types";
 
 const store = (id: string, name: string, storeFormat: string): Store => ({
@@ -77,69 +72,5 @@ describe("selectStores", () => {
         selectStores(stores, null, 6).selected.map((s) => s.accountId)
       );
     });
-  });
-});
-
-describe("searchQueryFor", () => {
-  it("använder de två första orden som börjar med en bokstav", () => {
-    expect(searchQueryFor("Kaffe Ebony Mörkrost 450g Gevalia")).toBe("Kaffe Ebony");
-  });
-  it("hoppar över ord som börjar med siffra (vikt, volym, förpackning)", () => {
-    expect(searchQueryFor("450g Kaffe 1-pack Gevalia")).toBe("Kaffe Gevalia");
-  });
-  it("faller tillbaka på hela namnet om inget ord börjar med bokstav", () => {
-    expect(searchQueryFor("33cl 6-pack")).toBe("33cl 6-pack");
-  });
-  it("hanterar åäö", () => {
-    expect(searchQueryFor("Äpple Royal Gala")).toBe("Äpple Royal");
-  });
-});
-
-describe("groupSearchJobs", () => {
-  const job = (storeId: string, productName: string, id: string, value = 0): SearchJob => ({
-    storeId,
-    productName,
-    retailerProductId: id,
-    quantity: 1,
-    value,
-  });
-
-  it("slår ihop varor i samma butik med samma sökfras till ett anrop", () => {
-    const groups = groupSearchJobs([
-      job("s1", "Mjölk Arla 1l", "A"),
-      job("s1", "Mjölk Arla 3%", "B"),
-      job("s1", "Smör Bregott", "C"),
-    ]);
-    expect(groups).toHaveLength(2);
-    expect(groups[0].items.map((i) => i.retailerProductId)).toEqual(["A", "B"]);
-  });
-
-  it("slår inte ihop mellan olika butiker", () => {
-    const groups = groupSearchJobs([job("s1", "Mjölk Arla", "A"), job("s2", "Mjölk Arla", "A")]);
-    expect(groups).toHaveLength(2);
-  });
-
-  it("färdigställer en butik i taget, dyraste varor först", () => {
-    const groups = groupSearchJobs([
-      job("s1", "Billig vara", "A", 5),
-      job("s2", "Billig vara", "A", 5),
-      job("s1", "Dyr vara", "B", 90),
-      job("s2", "Dyr vara", "B", 90),
-    ]);
-    expect(groups.map((g) => `${g.storeId}:${g.query}`)).toEqual([
-      "s1:Dyr vara",
-      "s1:Billig vara",
-      "s2:Dyr vara",
-      "s2:Billig vara",
-    ]);
-  });
-
-  it("antalet anrop är aldrig fler än antalet varor", () => {
-    const jobs = Array.from({ length: 20 }, (_, i) => job("s1", `Vara${i} X`, `R${i}`));
-    expect(groupSearchJobs(jobs).length).toBeLessThanOrEqual(jobs.length);
-  });
-
-  it("ger tom lista för inga jobb", () => {
-    expect(groupSearchJobs([])).toEqual([]);
   });
 });

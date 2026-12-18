@@ -280,10 +280,8 @@ export interface CallReport {
 
 /** Hur mycket av körningen som kom från cachen. */
 export interface CacheReport {
-  catalogueHits: number;
-  searchHits: number;
-  /** Prisuppslag (vara i butik) från cachen – saknas i äldre rapporter */
-  decoratedHits?: number;
+  /** Prisuppslag (vara i butik) som kom från cachen */
+  decoratedHits: number;
   oldestAt: number | null;
 }
 

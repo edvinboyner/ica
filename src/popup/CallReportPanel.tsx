@@ -53,13 +53,10 @@ export default function CallReportPanel({ report }: CallReportPanelProps) {
         </div>
       )}
 
-      {report.cache &&
-        (report.cache.catalogueHits > 0 ||
-          report.cache.searchHits > 0 ||
-          (report.cache.decoratedHits ?? 0) > 0) && (
+      {report.cache && report.cache.decoratedHits > 0 && (
         <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-[11px] text-gray-700 leading-snug">
           Sparade priser användes för{" "}
-          {(report.cache.decoratedHits ?? 0) + report.cache.searchHits} varor i butiker
+          {report.cache.decoratedHits} varor i butiker
           (inga nya anrop för dem)
           {report.cache.oldestAt ? `, äldst från kl ${formatCacheClock(report.cache.oldestAt)}` : ""}.
           Sparade priser gäller i högst 6 timmar.
